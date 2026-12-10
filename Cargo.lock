@@ -3453,6 +3453,7 @@ dependencies = [
  "hex",
  "rand 0.10.0",
  "rcgen",
+ "reqwest",
  "rustls 0.23.37",
  "rustls-pemfile",
  "serde",

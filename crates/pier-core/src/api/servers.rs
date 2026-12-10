@@ -921,6 +921,21 @@ pub fn spawn_heartbeat_task(state: SharedState) {
                     tracing::debug!("Peer {id} probe failed: {e}");
                 }
             }
+            {
+                let Ok(db) = state.db.lock() else {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    continue;
+                };
+                if let Err(e) = db.execute(
+                    "UPDATE servers SET status = 'offline', updated_at = datetime('now') \
+                     WHERE kind = 'agent' AND last_heartbeat IS NOT NULL \
+                       AND status <> 'offline' \
+                       AND last_heartbeat <= datetime('now', '-90 seconds')",
+                    [],
+                ) {
+                    tracing::debug!("Agent heartbeat sweep failed: {e}");
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
@@ -1856,6 +1871,7 @@ Requires=docker.service
 Type=simple
 EnvironmentFile=/etc/pier-agent/auth.env
 Environment="PIER_AGENT_PORT=$AGENT_PORT"
+Environment="PIER_CORE_URL=$PIER_CORE_URL"
 Environment="PIER_AGENT_DATA_DIR=/var/lib/pier-agent"
 Environment="PIER_AGENT_TLS_DIR=$AGENT_TLS_DIR"
 Environment="RUST_LOG=info"

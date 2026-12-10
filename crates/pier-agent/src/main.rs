@@ -254,6 +254,66 @@ fn spawn_cpu_sampler() {
     });
 }
 
+fn normalized_core_url(raw: Option<&str>) -> Option<String> {
+    let v = raw?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    Some(v.trim_end_matches('/').to_string())
+}
+
+fn core_url() -> Option<String> {
+    normalized_core_url(std::env::var("PIER_CORE_URL").ok().as_deref())
+}
+
+fn heartbeat_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    match std::env::var("PIER_CORE_CACERT")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+    {
+        Some(path) => {
+            let pem = std::fs::read(&path).map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        None => {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+    }
+    Ok(builder.build()?)
+}
+
+fn spawn_heartbeat_push(state: SharedState) {
+    let Some(base) = core_url() else {
+        tracing::info!("PIER_CORE_URL not set; heartbeat push disabled");
+        return;
+    };
+    tokio::spawn(async move {
+        let client = match heartbeat_client() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("heartbeat client init failed: {e}");
+                return;
+            }
+        };
+        let url = format!("{base}/api/v1/servers/heartbeat");
+        let body = serde_json::json!({
+            "agent_token": state.token,
+            "agent_tls_fingerprint": state.tls_fingerprint,
+        });
+        loop {
+            match client.post(&url).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) => tracing::warn!("heartbeat rejected: HTTP {}", resp.status().as_u16()),
+                Err(e) => tracing::warn!("heartbeat push failed: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+}
+
 /// Current host CPU usage percentage from the background sampler.
 fn current_cpu_usage() -> f32 {
     f32::from_bits(CPU_USAGE.load(std::sync::atomic::Ordering::Relaxed))
@@ -1190,6 +1250,7 @@ async fn main() -> Result<()> {
     // otherwise always report 0.0%. This keeps one `System` alive and caches
     // the latest reading for the `/metrics` handler.
     spawn_cpu_sampler();
+    spawn_heartbeat_push(state.clone());
 
     let app = Router::new()
         // Public health endpoint
@@ -1265,6 +1326,16 @@ mod tests {
     use super::*;
 
     const TOK: &str = "pier_srv_0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn normalizes_core_url() {
+        assert_eq!(normalized_core_url(None), None);
+        assert_eq!(normalized_core_url(Some("   ")), None);
+        assert_eq!(
+            normalized_core_url(Some(" https://100.64.0.4:8000/ ")),
+            Some("https://100.64.0.4:8000".to_string())
+        );
+    }
 
     fn hdrs(auth: Option<&str>) -> HeaderMap {
         let mut h = HeaderMap::new();
