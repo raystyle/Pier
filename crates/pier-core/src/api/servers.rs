@@ -43,6 +43,11 @@ pub struct CreateServerRequest {
     /// Token issued by the remote core ("Allow external control" → Issue Token).
     #[serde(default)]
     pub api_token: Option<String>,
+    /// Opt this server's row into the read-only contract: the token rotator
+    /// skips it and the UI can render the state. The agent's own 403 gate
+    /// is `PIER_AGENT_READONLY=1` on the host — this column is core's mirror.
+    #[serde(default)]
+    pub read_only: Option<bool>,
 }
 
 fn default_kind() -> String {
@@ -77,7 +82,8 @@ pub async fn list(State(state): State<SharedState>) -> AppResult<impl IntoRespon
                 memory_total, docker_version, remote_version, last_error, is_local, created_at,
                 country, city, country_code,
                 CASE WHEN federation_token IS NULL OR federation_token = ''
-                     THEN 0 ELSE 1 END AS federation_paired
+                     THEN 0 ELSE 1 END AS federation_paired,
+                read_only
          FROM servers ORDER BY is_local DESC, kind ASC, created_at ASC",
     )?;
     let items: Vec<serde_json::Value> = stmt
@@ -103,6 +109,7 @@ pub async fn list(State(state): State<SharedState>) -> AppResult<impl IntoRespon
                 "city": row.get::<_, Option<String>>(17)?,
                 "country_code": row.get::<_, Option<String>>(18)?,
                 "federation_paired": row.get::<_, i64>(19)? == 1,
+                "read_only": row.get::<_, bool>(20)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -158,10 +165,10 @@ pub async fn create(
                     "INSERT INTO servers
                         (id, name, kind, host, port, agent_token,
                          bootstrap_token_hash, bootstrap_expires_at,
-                         ssh_user, ssh_port)
+                         ssh_user, ssh_port, read_only)
                      VALUES (?1, ?2, 'agent', ?3, ?4, '',
                              ?5, ?6,
-                             ?7, ?8)",
+                             ?7, ?8, ?9)",
                     rusqlite::params![
                         id,
                         name,
@@ -170,7 +177,8 @@ pub async fn create(
                         server_token::hash(&bootstrap.plaintext),
                         expires_at,
                         body.ssh_user,
-                        body.ssh_port.unwrap_or(22)
+                        body.ssh_port.unwrap_or(22),
+                        body.read_only.unwrap_or(false)
                     ],
                 )?;
             }
@@ -292,10 +300,20 @@ pub async fn rotate_token_internal(state: &SharedState, id: &str) -> AppResult<R
         is_local,
         kind,
         tls_fingerprint,
+        read_only,
     } = get_server_info(state, id)?;
     if kind != KIND_AGENT {
         return Err(AppError::BadRequest(crate::i18n::te(
             "errors.servers.rotate_agent_only",
+        )));
+    }
+    // Read-only rows opt out of rotation BEFORE any side effect: no token
+    // minted, nothing POSTed to the agent (a PIER_AGENT_READONLY=1 agent
+    // would 403 it), no DB write. Rotating anyway would only burn the
+    // retry cycle every tick.
+    if read_only {
+        return Err(AppError::BadRequest(crate::i18n::te(
+            "errors.servers.rotate_read_only",
         )));
     }
     if is_local {
@@ -1215,6 +1233,46 @@ pub struct RenameServerRequest {
     pub name: String,
 }
 
+/// PATCH /api/v1/servers/{id} — partial update.
+///
+/// Only fields present in the body are written; absent fields are left
+/// untouched (an Option-None field contributes nothing to the SET clause).
+/// Today that's `read_only`; `name` stays on its dedicated PUT /name route.
+#[derive(Deserialize)]
+pub struct PatchServerRequest {
+    #[serde(default)]
+    pub read_only: Option<bool>,
+}
+
+pub async fn patch(
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    Json(body): Json<PatchServerRequest>,
+) -> AppResult<impl IntoResponse> {
+    if body.read_only.is_none() {
+        return Err(AppError::BadRequest(crate::i18n::te(
+            "errors.servers.patch_empty_body",
+        )));
+    }
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
+    let rows = db.execute(
+        "UPDATE servers SET read_only = ?1, updated_at = datetime('now') WHERE id = ?2",
+        rusqlite::params![body.read_only, id],
+    )?;
+    if rows == 0 {
+        return Err(AppError::NotFound(crate::i18n::te_args(
+            "errors.servers.server_not_found",
+            &[("id", &id)],
+        )));
+    }
+    Ok(Json(
+        serde_json::json!({"ok": true, "read_only": body.read_only}),
+    ))
+}
+
 /// GET /api/v1/servers/{id} — server detail with full metadata
 pub async fn get(
     State(state): State<SharedState>,
@@ -1233,7 +1291,8 @@ pub async fn get(
                 CASE WHEN bootstrap_token_hash IS NULL THEN 0 ELSE 1 END AS bootstrap_pending,
                 token_rotated_at, token_version,
                 CASE WHEN federation_token IS NULL OR federation_token = ''
-                     THEN 0 ELSE 1 END AS federation_paired
+                     THEN 0 ELSE 1 END AS federation_paired,
+                read_only
          FROM servers WHERE id = ?1",
             [&id],
             |row| {
@@ -1267,6 +1326,7 @@ pub async fn get(
                     "token_rotated_at": row.get::<_, Option<i64>>(22)?,
                     "token_version": row.get::<_, i64>(23)?,
                     "federation_paired": row.get::<_, i64>(24)? == 1,
+                    "read_only": row.get::<_, bool>(25)?,
                 }))
             },
         )
@@ -1320,7 +1380,13 @@ pub async fn containers(
                     "id": c.id.as_deref().unwrap_or(""),
                     "names": c.names.as_ref().map(|n| n.join(", ")).unwrap_or_default(),
                     "image": c.image.as_deref().unwrap_or(""),
-                    "state": format!("{:?}", c.state),
+                    // Lowercase, matching `docker::containers::list_containers`
+                    // and the UI's `c.state === 'running'` comparison. Keep the
+                    // agent's `/containers` payload identical to this branch.
+                    "state": c
+                        .state
+                        .map(|s| format!("{s:?}").to_lowercase())
+                        .unwrap_or_else(|| "unknown".to_string()),
                     "status": c.status.as_deref().unwrap_or(""),
                 })
             })
@@ -1328,9 +1394,12 @@ pub async fn containers(
         return Ok(Json(serde_json::json!({"ok": true, "containers": items})));
     }
 
-    // Proxy to remote agent
+    // Proxy to remote agent. The dedicated /containers endpoint lists ALL
+    // containers on the host (the legacy /status route requires a
+    // stack_name; calling it without one 400s and a naive json() decode
+    // then 500s the panel).
     let url = format!(
-        "https://{}/api/v1/agent/status",
+        "https://{}/api/v1/agent/containers",
         crate::network::address::authority(&host, port)
     );
     let client = crate::network::agent_client::build_agent_client(
@@ -1349,11 +1418,37 @@ pub async fn containers(
                 &[("error", &e.to_string())],
             ))
         })?;
+    // Non-2xx → surface status + body as a 400, never a bare 500 from a
+    // failed json() decode (the panel would show a stack instead of the
+    // agent's own error). `error_for_status` would drop the body, so this
+    // follows the is_success + text() idiom the rotate handler uses.
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = truncate_300(&resp.text().await.unwrap_or_default());
+        return Err(AppError::BadRequest(crate::i18n::te_args(
+            "errors.servers.agent_list_failed",
+            &[("status", &status.to_string()), ("body", &body)],
+        )));
+    }
     let data: serde_json::Value = resp
         .json()
         .await
         .map_err(|e| AppError::Internal(anyhow::anyhow!("JSON: {e}")))?;
     Ok(Json(data))
+}
+
+/// Clamp an agent error body for display: ≤300 chars, cut on a char
+/// boundary. Agents reply with one-line JSON errors, but a proxy or
+/// captive portal in front of the host can return a whole HTML page.
+fn truncate_300(s: &str) -> String {
+    if s.len() <= 300 {
+        return s.to_string();
+    }
+    let mut end = 300;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 /// POST /api/v1/servers/{id}/deploy — proxy deploy to remote agent
@@ -1845,6 +1940,9 @@ pub(crate) struct AgentConn {
     pub is_local: bool,
     pub kind: String,
     pub tls_fingerprint: Option<String>,
+    /// Server row's `read_only` flag (migration 77). True ⇒ core must not
+    /// attempt write-face agent calls for this row; the rotator skips it.
+    pub read_only: bool,
 }
 
 /// Helper: extract server connection info. See [`AgentConn`].
@@ -1868,7 +1966,8 @@ pub(crate) fn get_server_info(state: &SharedState, id: &str) -> Result<AgentConn
     let row = db
         .query_row(
             "SELECT s.host, s.port, s.agent_token, s.is_local, s.kind,
-                    wp.assigned_ip, wp.status, wc.enabled, s.agent_tls_fingerprint
+                    wp.assigned_ip, wp.status, wc.enabled, s.agent_tls_fingerprint,
+                    s.read_only
              FROM servers s
              LEFT JOIN wireguard_peers wp ON wp.server_id = s.id
              LEFT JOIN wireguard_config wc ON wc.id = 1
@@ -1885,6 +1984,7 @@ pub(crate) fn get_server_info(state: &SharedState, id: &str) -> Result<AgentConn
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<i64>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, bool>(9)?,
                 ))
             },
         )
@@ -1905,6 +2005,7 @@ pub(crate) fn get_server_info(state: &SharedState, id: &str) -> Result<AgentConn
         mesh_status,
         mesh_enabled,
         tls_fingerprint,
+        read_only,
     ) = row;
     let mesh_active = mesh_enabled.unwrap_or(0) == 1
         && mesh_status.as_deref() == Some("active")
@@ -1921,5 +2022,6 @@ pub(crate) fn get_server_info(state: &SharedState, id: &str) -> Result<AgentConn
         is_local,
         kind,
         tls_fingerprint,
+        read_only,
     })
 }

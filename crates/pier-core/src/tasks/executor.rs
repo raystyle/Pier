@@ -87,6 +87,8 @@ pub async fn start_run(state: &SharedState, spec: StartSpec) -> Result<String, A
         is_local,
         kind,
         tls_fingerprint,
+        // Tasks are not part of the read-only write face; the flag is unused.
+        ..
     } = get_server_info(state, &spec.server_id)?;
     if kind == "peer" {
         return finalize_unreachable(state, &task_id, "tasks not supported on peer servers");

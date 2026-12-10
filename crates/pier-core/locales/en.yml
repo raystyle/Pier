@@ -2484,6 +2484,9 @@ errors:
     compose_yaml_required: compose_yaml required
     token_param_required: token parameter required
     id_param_required: id parameter required
+    agent_list_failed: "agent refused container list (%{status}): %{body}"
+    rotate_read_only: server is marked read-only — token rotation is skipped
+    patch_empty_body: PATCH body must include at least one field
   databases:
     resource_not_found: Resource %{id} not found
     management_unsupported_engine: Database management only supported for PostgreSQL, MySQL, and MongoDB

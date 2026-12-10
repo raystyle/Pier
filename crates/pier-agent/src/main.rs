@@ -86,6 +86,123 @@ macro_rules! require_auth {
 pub(crate) use require_auth;
 
 // ---------------------------------------------------------------------------
+// Read-only mode (PIER_AGENT_READONLY=1)
+// ---------------------------------------------------------------------------
+
+/// Only the literal string `1` enables read-only mode; unset, `0`, `true`
+/// and empty are all OFF. A single unambiguous spelling keeps the audit
+/// story simple: `PIER_AGENT_READONLY=1` means every write-face route below
+/// answers 403, anything else means stock behavior (zero change for
+/// existing hosts).
+fn readonly_from_value(v: Result<String, std::env::VarError>) -> bool {
+    v.as_deref() == Ok("1")
+}
+
+pub(crate) fn read_only_enabled() -> bool {
+    readonly_from_value(std::env::var("PIER_AGENT_READONLY"))
+}
+
+/// Pure predicate: is this method+path part of the agent's write face?
+/// Everything else (/health, /metrics, /status, /containers, shell polls,
+/// mesh preflight, tls fingerprint) stays readable in read-only mode.
+fn is_blocked_write(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    matches!(
+        path,
+        "/api/v1/agent/deploy"
+            | "/api/v1/agent/stop"
+            | "/api/v1/agent/promote"
+            | "/api/v1/agent/files"
+            | "/api/v1/agent/exec"
+            | "/api/v1/agent/shell"
+            | "/api/v1/agent/auth/rotate"
+    ) || (path.starts_with("/api/v1/agent/shell/") && path.ends_with("/cancel"))
+        || (path.starts_with("/api/v1/agent/mesh/") && path != "/api/v1/agent/mesh/preflight")
+}
+
+/// What the read-only guard should do with one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardDecision {
+    /// Read-only is off, or this is not a write-face request: hand off to the
+    /// handler unchanged (it runs its own `require_auth!`).
+    Allow,
+    /// Write-face request while read-only, but no valid bearer: 401 first.
+    Unauthorized,
+    /// Write-face request while read-only, authenticated: 403.
+    Forbidden,
+}
+
+/// The complete gate as a pure function, so the read-only-off passthrough and
+/// the auth-before-403 ordering are unit-testable without a Router or Docker.
+///
+/// Three properties are load-bearing:
+///
+///   * **Read-only off ⇒ always Allow.** The middleware wraps every route, so
+///     a gate that fired unconditionally would 403 stock hosts' writes and
+///     401 the public `/health` endpoint. `PIER_AGENT_READONLY` not being the
+///     literal `1` must be a complete no-op.
+///   * **Auth before 403 on write-face requests.** An unauthenticated caller
+///     gets the same 401 as with read-only off; answering 403 would leak that
+///     this host is the read-only one.
+///   * **Read-face requests never gated.** `/health` stays public, and every
+///     other read route keeps relying on its handler's own `require_auth!`.
+fn guard_decision(
+    read_only: bool,
+    authenticated: bool,
+    method: &axum::http::Method,
+    path: &str,
+) -> GuardDecision {
+    if !read_only || !is_blocked_write(method, path) {
+        return GuardDecision::Allow;
+    }
+    if !authenticated {
+        GuardDecision::Unauthorized
+    } else {
+        GuardDecision::Forbidden
+    }
+}
+
+/// Middleware mounted via `route_layer` over the whole agent router.
+///
+/// It is a complete no-op unless `PIER_AGENT_READONLY` is the literal `1`;
+/// when armed it only gates the write face, and the handlers keep their
+/// existing `require_auth!` behavior for everything else.
+async fn readonly_guard(
+    axum::extract::State(state): axum::extract::State<SharedState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let decision = guard_decision(
+        read_only_enabled(),
+        token_matches(req.headers(), &state.token),
+        req.method(),
+        req.uri().path(),
+    );
+    match decision {
+        GuardDecision::Allow => next.run(req).await,
+        GuardDecision::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        )
+            .into_response(),
+        GuardDecision::Forbidden => {
+            tracing::warn!(
+                method = %req.method(),
+                path = %req.uri().path(),
+                "read-only agent refused write-face request"
+            );
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "agent is read-only"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GET /health
 // ---------------------------------------------------------------------------
 
@@ -200,6 +317,65 @@ async fn metrics(State(state): State<SharedState>, headers: HeaderMap) -> impl I
         "containers": containers,
     }))
     .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/agent/containers — list ALL containers on this host.
+//
+// Core's servers.rs `containers` handler proxies here for kind='agent'
+// hosts. The response shape must stay field-for-field identical to the
+// local branch of that handler, because core relays the agent's JSON
+// straight through to the UI without re-mapping. Notably `names` is a
+// joined string, NOT the array bollard returns.
+// ---------------------------------------------------------------------------
+
+async fn list_all_containers(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    require_auth!(headers, state);
+
+    match state
+        .docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            all: true,
+            ..Default::default()
+        }))
+        .await
+    {
+        Ok(containers) => Json(serde_json::json!({
+            "ok": true,
+            "containers": containers
+                .iter()
+                .map(container_item_json)
+                .collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("docker list: {e}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// One entry of the `/api/v1/agent/containers` payload, in the exact shape
+/// core's local branch produces. Split out so tests can pin the contract
+/// without a Docker connection.
+fn container_item_json(c: &bollard::models::ContainerSummary) -> serde_json::Value {
+    serde_json::json!({
+        "id": c.id.as_deref().unwrap_or(""),
+        "names": c.names.as_ref().map(|n| n.join(", ")).unwrap_or_default(),
+        "image": c.image.as_deref().unwrap_or(""),
+        // Lowercase, matching `docker::containers::list_containers` and the
+        // UI's `c.state === 'running'` comparison. Debug-printing the Option
+        // would yield "Some(RUNNING)", which never matches.
+        "state": c
+            .state
+            .map(|s| format!("{s:?}").to_lowercase())
+            .unwrap_or_else(|| "unknown".to_string()),
+        "status": c.status.as_deref().unwrap_or(""),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,6 +1190,21 @@ async fn main() -> Result<()> {
             "/api/v1/agent/shell/{run_id}/cancel",
             post(shell::cancel_run),
         )
+        // Read-only gate (PIER_AGENT_READONLY=1): every write-face route
+        // above answers 403 once enabled, read routes below stay open.
+        // `route_layer` only covers routes registered BEFORE it, hence the
+        // ordering — writes first, then the layer, then reads. The layer is
+        // given the state explicitly (`from_fn_with_state`) because it
+        // extracts `State<SharedState>`, and it must be built before the
+        // `.with_state(state)` move below.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            readonly_guard,
+        ))
+        // Read-only routes, deliberately after the guard: all-containers
+        // listing (new), plus the read endpoints already declared above
+        // only incidentally — GETs pass through `is_blocked_write` untouched.
+        .route("/api/v1/agent/containers", get(list_all_containers))
         .with_state(state);
 
     // `[::]:PORT` binds both IPv4 and IPv6 on Linux by default
@@ -1089,5 +1280,174 @@ mod tests {
             );
         }
         assert!(!token_matches(&hdrs(None), ""));
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-only mode: the 403 decision is `is_blocked_write` (pure, no
+    // Router/docker needed) plus the middleware wrapper's auth-first order.
+    // -----------------------------------------------------------------------
+
+    use axum::http::Method;
+
+    const WRITE_ROUTES: &[(&str, &str)] = &[
+        ("POST", "/api/v1/agent/deploy"),
+        ("POST", "/api/v1/agent/stop"),
+        ("POST", "/api/v1/agent/promote"),
+        ("POST", "/api/v1/agent/files"),
+        ("POST", "/api/v1/agent/exec"),
+        ("POST", "/api/v1/agent/shell"),
+        ("POST", "/api/v1/agent/shell/abc123/cancel"),
+        ("POST", "/api/v1/agent/mesh/apply"),
+        ("POST", "/api/v1/agent/auth/rotate"),
+    ];
+
+    const READ_ROUTES: &[(&str, &str)] = &[
+        ("GET", "/health"),
+        ("GET", "/metrics"),
+        ("GET", "/api/v1/agent/status"),
+        ("GET", "/api/v1/agent/containers"),
+        ("GET", "/api/v1/agent/shell/abc123"),
+        ("GET", "/api/v1/agent/mesh/preflight"),
+        ("GET", "/api/v1/agent/tls/fingerprint"),
+    ];
+
+    #[test]
+    fn readonly_blocks_every_write_route() {
+        for (method, path) in WRITE_ROUTES {
+            assert!(
+                is_blocked_write(&Method::from_bytes(method.as_bytes()).unwrap(), path),
+                "{method} {path} should be blocked in read-only mode"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_leaves_read_routes_open() {
+        for (method, path) in READ_ROUTES {
+            assert!(
+                !is_blocked_write(&Method::from_bytes(method.as_bytes()).unwrap(), path),
+                "{method} {path} must stay available in read-only mode"
+            );
+        }
+        // Non-POST on a write-face path is never blocked either — the gate
+        // is method+path, not path alone.
+        assert!(!is_blocked_write(&Method::GET, "/api/v1/agent/deploy"));
+    }
+
+    #[test]
+    fn readonly_flag_is_literal_one_only() {
+        assert!(readonly_from_value(Ok("1".to_string())));
+        for v in ["0", "true", "", "yes", "2", " 1", "on", "TRUE"] {
+            assert!(
+                !readonly_from_value(Ok(v.to_string())),
+                "PIER_AGENT_READONLY={v:?} must NOT enable read-only"
+            );
+        }
+        assert!(!readonly_from_value(Err(std::env::VarError::NotPresent)));
+    }
+
+    /// Read-only OFF must be a total no-op: the middleware wraps the whole
+    /// router, so anything but `Allow` here would 403 stock hosts' writes and
+    /// 401 their public `/health` checks.
+    #[test]
+    fn guard_decision_is_noop_when_readonly_off() {
+        for (method, path) in WRITE_ROUTES.iter().chain(READ_ROUTES) {
+            let m = Method::from_bytes(method.as_bytes()).unwrap();
+            for authenticated in [false, true] {
+                assert_eq!(
+                    guard_decision(false, authenticated, &m, path),
+                    GuardDecision::Allow,
+                    "read-only off: {method} {path} must not be gated"
+                );
+            }
+        }
+    }
+
+    /// Auth runs FIRST on write-face requests: an unauthenticated caller sees
+    /// the same 401 as with read-only off, and only an authenticated one gets
+    /// the 403. A 403 to a stranger would advertise this host as read-only.
+    #[test]
+    fn guard_decision_auth_precedes_403() {
+        let method = Method::POST;
+        let path = "/api/v1/agent/deploy";
+        // Pure decision, using the same token_matches the middleware uses.
+        let ok = token_matches(&hdrs(Some(&format!("Bearer {TOK}"))), TOK);
+        let bad = token_matches(&hdrs(Some("Bearer wrong")), TOK);
+        let none = token_matches(&hdrs(None), TOK);
+        assert_eq!(
+            guard_decision(true, none, &method, path),
+            GuardDecision::Unauthorized
+        );
+        assert_eq!(
+            guard_decision(true, bad, &method, path),
+            GuardDecision::Unauthorized
+        );
+        assert_eq!(
+            guard_decision(true, ok, &method, path),
+            GuardDecision::Forbidden
+        );
+    }
+
+    /// Even when armed, read-face traffic passes through — `/health` stays
+    /// public and the other reads reach their handlers' own auth checks.
+    #[test]
+    fn guard_decision_leaves_read_face_open_when_armed() {
+        for (method, path) in READ_ROUTES {
+            let m = Method::from_bytes(method.as_bytes()).unwrap();
+            for authenticated in [false, true] {
+                assert_eq!(
+                    guard_decision(true, authenticated, &m, path),
+                    GuardDecision::Allow,
+                    "read-only on: {method} {path} must stay open"
+                );
+            }
+        }
+    }
+
+    /// Contract: `/api/v1/agent/containers` must serialize exactly the five
+    /// keys core's local branch emits, with `names` joined into a string and
+    /// `state` lowercased to match the UI's `c.state === 'running'` check.
+    /// Core relays the agent's JSON straight to the UI, so any drift here
+    /// is a wire-contract break, not a cosmetic one.
+    #[test]
+    fn containers_json_matches_core_local_shape() {
+        let summary = bollard::models::ContainerSummary {
+            id: Some("abc123".to_string()),
+            names: Some(vec!["/stack-web-1".to_string(), "stack-web-1".to_string()]),
+            image: Some("nginx:1.27".to_string()),
+            state: Some(bollard::models::ContainerSummaryStateEnum::RUNNING),
+            status: Some("Up 2 hours".to_string()),
+            ..Default::default()
+        };
+        let item = container_item_json(&summary);
+        assert_eq!(
+            item,
+            serde_json::json!({
+                "id": "abc123",
+                "names": "/stack-web-1, stack-web-1",
+                "image": "nginx:1.27",
+                "state": "running",
+                "status": "Up 2 hours",
+            })
+        );
+        // Field order is irrelevant on the wire (serde_json's default map is
+        // sorted), but the key SET must be exact — pin the five names, no
+        // more, no fewer.
+        let mut keys: Vec<&str> = item
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["id", "image", "names", "state", "status"]);
+        // Empty summary degrades to empty strings, never null/array — the
+        // remote branch must mirror the local branch's unwraps exactly.
+        let empty = container_item_json(&bollard::models::ContainerSummary::default());
+        assert_eq!(empty["names"], serde_json::json!(""));
+        assert!(empty["names"].is_string());
+        // Unknown state must be the same sentinel the canonical core lister
+        // uses ("unknown"), not "none" or the Debug string "Some(EMPTY)".
+        assert_eq!(empty["state"], serde_json::json!("unknown"));
     }
 }

@@ -2449,6 +2449,9 @@ errors:
     compose_yaml_required: compose_yaml es obligatorio
     token_param_required: el parámetro token es obligatorio
     id_param_required: el parámetro id es obligatorio
+    agent_list_failed: "el agente rechazó la lista de contenedores (%{status}): %{body}"
+    rotate_read_only: el servidor está marcado como solo lectura — se omite la rotación de tokens
+    patch_empty_body: el cuerpo del PATCH debe incluir al menos un campo
   databases:
     resource_not_found: No se encontró el recurso %{id}
     management_unsupported_engine: La gestión de bases de datos solo es compatible con PostgreSQL, MySQL y MongoDB

@@ -1710,6 +1710,13 @@ const MIGRATIONS: &[&str] = &[
     WHERE catalog_id = 'amneziawg'
       AND compose_content LIKE '%:51820"%';
     "#,
+    // Migration 77: mark a server row read-only. Set from the panel; core's
+    // token rotator skips `read_only = 1` rows (an agent running with
+    // PIER_AGENT_READONLY=1 would refuse the rotate POST with 403). Additive
+    // column only — legacy rows default to 0 and an old binary ignores it.
+    r#"
+    ALTER TABLE servers ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// One-time cleanup of `port_allocations` rows that repeat a container port.

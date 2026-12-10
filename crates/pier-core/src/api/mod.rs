@@ -663,6 +663,7 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         // see what infrastructure exists in the UI.
         .route("/servers", post(servers::create))
         .route("/servers/{id}", delete(servers::remove))
+        .route("/servers/{id}", patch(servers::patch))
         .route("/servers/{id}/name", put(servers::rename))
         .route("/servers/{id}/test", post(servers::test_connection))
         .route("/servers/{id}/rotate", post(servers::rotate_token))
