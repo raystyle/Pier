@@ -881,6 +881,15 @@ async fn stack_status(
         state.data_dir, q.stack_name
     );
 
+    // Probe the compose file ourselves rather than letting `docker compose`
+    // report it: docker's error text embeds the absolute host path, and a
+    // missing stack is the client's problem (404), not a server fault (500).
+    if let Err(e) = tokio::fs::metadata(&compose_path).await {
+        tracing::warn!(stack = %q.stack_name, error = %e, "stack status: compose file unreadable");
+        let (status, msg) = stack_status_error(&e);
+        return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
+
     let output = tokio::process::Command::new("docker")
         .args(["compose", "-f", &compose_path, "ps", "--format", "json"])
         .output()
@@ -896,18 +905,41 @@ async fn stack_status(
                 .collect();
             Json(serde_json::json!({"ok": true, "containers": containers})).into_response()
         }
-        Ok(out) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": String::from_utf8_lossy(&out.stderr),
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("{e}")})),
-        )
-            .into_response(),
+        // Both branches below answer with a fixed body: docker's stderr and
+        // the spawn error echo the absolute compose path, which must not leak
+        // to whoever can reach the agent port. The detail stays in the log.
+        Ok(out) => {
+            tracing::warn!(
+                stack = %q.stack_name,
+                stderr = %String::from_utf8_lossy(&out.stderr),
+                "stack status: docker compose ps failed"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "stack status failed" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::warn!(stack = %q.stack_name, error = %e, "stack status: spawn failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "stack status failed" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Map a stack-status failure to its HTTP status and body text. The texts are
+/// fixed literals because the underlying error (docker's stderr included) can
+/// embed the host-absolute compose path — an information leak into the
+/// response body; operators get the real detail from `tracing::warn!`.
+fn stack_status_error(e: &std::io::Error) -> (StatusCode, &'static str) {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        (StatusCode::NOT_FOUND, "stack not found")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "stack status failed")
     }
 }
 
@@ -1266,6 +1298,23 @@ mod tests {
             TOK
         ));
         assert!(!token_matches(&hdrs(None), TOK));
+    }
+
+    #[test]
+    fn stack_status_error_maps_not_found_to_404_without_path() {
+        let (status, msg) = stack_status_error(&std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(msg, "stack not found");
+        assert!(!msg.contains("/opt/") && !msg.contains(".yml"));
+    }
+
+    #[test]
+    fn stack_status_error_maps_other_io_errors_to_500_fixed_text() {
+        let (status, msg) =
+            stack_status_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(msg, "stack status failed");
+        assert!(!msg.contains("/opt/") && !msg.contains(".yml"));
     }
 
     /// Regression: an unconfigured token must authenticate nothing. `main`
