@@ -307,7 +307,12 @@ fn spawn_heartbeat_push(state: SharedState) {
             match client.post(&url).json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => {}
                 Ok(resp) => tracing::warn!("heartbeat rejected: HTTP {}", resp.status().as_u16()),
-                Err(e) => tracing::warn!("heartbeat push failed: {e}"),
+                Err(e) => {
+                    let cause = std::error::Error::source(&e)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    tracing::warn!("heartbeat push failed: {e}; cause: {cause}");
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
