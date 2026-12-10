@@ -2450,6 +2450,9 @@ errors:
     compose_yaml_required: compose_yaml 为必填项
     token_param_required: token 参数为必填项
     id_param_required: id 参数为必填项
+    agent_list_failed: "agent 拒绝了容器列表请求（%{status}）：%{body}"
+    rotate_read_only: 服务器已标记为只读——跳过令牌轮换
+    patch_empty_body: PATCH 请求体必须至少包含一个字段
   databases:
     resource_not_found: 未找到资源 %{id}
     management_unsupported_engine: 数据库管理仅支持 PostgreSQL、MySQL 和 MongoDB
