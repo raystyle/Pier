@@ -96,7 +96,7 @@ pub async fn list(State(state): State<SharedState>) -> AppResult<impl IntoRespon
                 "port": row.get::<_, i64>(4)?,
                 "url": row.get::<_, Option<String>>(5)?,
                 "status": row.get::<_, String>(6)?,
-                "last_heartbeat": row.get::<_, Option<String>>(7)?,
+                "last_heartbeat": hb_utc(row.get::<_, Option<String>>(7)?),
                 "os_info": row.get::<_, Option<String>>(8)?,
                 "cpu_count": row.get::<_, Option<i64>>(9)?,
                 "memory_total": row.get::<_, Option<i64>>(10)?,
@@ -1323,7 +1323,7 @@ pub async fn get(
                     // active credential without us shipping the secret over
                     // the wire on every page load.
                     "status": row.get::<_, String>(6)?,
-                    "last_heartbeat": row.get::<_, Option<String>>(7)?,
+                    "last_heartbeat": hb_utc(row.get::<_, Option<String>>(7)?),
                     "os_info": row.get::<_, Option<String>>(8)?,
                     "cpu_count": row.get::<_, Option<i64>>(9)?,
                     "memory_total": row.get::<_, Option<i64>>(10)?,
@@ -2039,5 +2039,13 @@ pub(crate) fn get_server_info(state: &SharedState, id: &str) -> Result<AgentConn
         kind,
         tls_fingerprint,
         read_only,
+    })
+}
+
+fn hb_utc(v: Option<String>) -> Option<String> {
+    v.map(|s| {
+        crate::alerts::metrics::parse_sqlite_ts(&s)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or(s)
     })
 }

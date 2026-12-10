@@ -224,7 +224,7 @@ async fn fetch_ssl_days_left(state: &SharedState, scope_id: Option<&str>) -> Opt
     }
 }
 
-fn parse_sqlite_ts(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_sqlite_ts(s: &str) -> Option<DateTime<Utc>> {
     let padded = format!("{s}+00:00");
     chrono::DateTime::parse_from_str(&padded, "%Y-%m-%d %H:%M:%S%:z")
         .ok()

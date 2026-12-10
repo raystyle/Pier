@@ -181,7 +181,7 @@ systemctl enable --now pier</pre>
                 </span>
             </div>
             <div class="flex justify-between text-sm"><span class="text-gray-500">{{ t('servers_detail.images') }}</span><span class="text-gray-700 dark:text-gray-200" x-text="docker.images ?? '--'"></span></div>
-            <div class="flex justify-between text-sm"><span class="text-gray-500">{{ t('servers_detail.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-200" x-text="server.last_heartbeat ? new Date(server.last_heartbeat).toLocaleString() : (server.is_local ? '{{ t('servers_detail.local') }}' : '{{ t('servers_detail.never') }}')"></span></div>
+            <div class="flex justify-between text-sm"><span class="text-gray-500">{{ t('servers_detail.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-200" x-text="server.last_heartbeat ? formatHeartbeat(server.last_heartbeat) : (server.is_local ? '{{ t('servers_detail.local') }}' : '{{ t('servers_detail.never') }}')"></span></div>
         </div>
     </div>
 
@@ -555,6 +555,14 @@ function serverDetail(serverId) {
             if (mins < 1) return '{{ t('servers_detail.expires_lt_minute') }}';
             if (mins === 1) return '{{ t('servers_detail.expires_1_minute') }}';
             return '{{ t('servers_detail.expires_n_minutes', count='%{count}') }}'.replace('%{count}', mins);
+        },
+
+        formatHeartbeat(v) {
+            if (!v) return '';
+            let s = String(v);
+            if (s.indexOf('Z') < 0 && s.indexOf('+') < 0) s = s.replace(' ', 'T') + 'Z';
+            const d = new Date(s);
+            return isNaN(d.getTime()) ? '' : d.toLocaleString();
         },
 
         formatRotated(ts) {

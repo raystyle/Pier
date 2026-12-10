@@ -510,7 +510,7 @@
                         <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.host') }}</span><span class="text-gray-700 dark:text-gray-300 font-mono" x-text="srv.host + ':' + srv.port"></span></div>
                         <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.os') }}</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.os_info || '--'"></span></div>
                         <div class="flex justify-between"><span class="text-gray-500">Docker</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.docker_version || '--'"></span></div>
-                        <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.last_heartbeat || '{{ t('servers_list.never') }}'"></span></div>
+                        <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.last_heartbeat ? new Date(srv.last_heartbeat).toLocaleString() : '{{ t('servers_list.never') }}'"></span></div>
                     </div>
                 </template>
 
@@ -518,7 +518,7 @@
                 <template x-if="srv.kind === 'peer'">
                     <div class="space-y-2 text-xs">
                         <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.url') }}</span><span class="text-gray-700 dark:text-gray-300 font-mono truncate ml-2" x-text="srv.url"></span></div>
-                        <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.last_heartbeat || '{{ t('servers_list.never') }}'"></span></div>
+                        <div class="flex justify-between"><span class="text-gray-500">{{ t('servers_list.last_heartbeat') }}</span><span class="text-gray-700 dark:text-gray-300" x-text="srv.last_heartbeat ? new Date(srv.last_heartbeat).toLocaleString() : '{{ t('servers_list.never') }}'"></span></div>
                         <template x-if="srv.last_error">
                             <div class="bg-red-50 dark:bg-red-500/10 rounded px-2 py-1 text-red-700 dark:text-red-400" x-text="srv.last_error"></div>
                         </template>
