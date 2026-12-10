@@ -113,3 +113,85 @@ jobs:
             pier-net-helper-linux-amd64.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ── musl-static agent ─────────────────────────────────────────────────
+  # The default gnu build is produced on ubuntu-latest, so it depends on that
+  # runner's glibc (2.39 today). Enrolling a host with an older glibc
+  # (Ubuntu 22.04 / glibc 2.35) then fails at exec time:
+  # "version `GLIBC_2.38' not found" — the binary is dynamically linked, and
+  # nothing in the agent can degrade around that. Observed while enrolling
+  # lan-linux2, whose 8.28 MB gnu agent handshook fine but could not start.
+  #
+  # So we also publish a statically linked musl build: no glibc version
+  # requirements at all, runs on any x86_64 Linux. The name is deliberately
+  # additive (`-musl`): the gnu asset names are load-bearing (install scripts
+  # and core's /opt/pier/bin staging read those exact filenames), so the musl
+  # variant must be opt-in and never shadow them.
+  #
+  # `needs: build` keeps the two jobs from touching `latest` concurrently.
+  # Only `latest` gets the musl asset; versioned releases stay gnu-only until
+  # a version bump actually needs a static pin.
+  agent-musl:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain + musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools cmake
+
+      - name: Cache cargo registry & musl build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-musl-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-musl-
+
+      - name: Build static pier-agent
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release -p pier-agent --target x86_64-unknown-linux-musl
+
+      - name: Verify the binary is static (no glibc dependency)
+        run: |
+          BIN=target/x86_64-unknown-linux-musl/release/pier-agent
+          file "$BIN"
+          if readelf -d "$BIN" | grep -q NEEDED; then
+            echo "::error::$BIN is dynamically linked (NEEDED entries present)" >&2
+            readelf -d "$BIN" >&2
+            exit 1
+          fi
+          if readelf -V "$BIN" 2>/dev/null | grep -q 'GLIBC_'; then
+            echo "::error::$BIN still carries GLIBC version requirements" >&2
+            exit 1
+          fi
+          echo "static OK: no NEEDED entries, no GLIBC version tags"
+
+      - name: Prepare musl artifact
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/pier-agent pier-agent-linux-amd64-musl
+          chmod +x pier-agent-linux-amd64-musl
+          sha256sum pier-agent-linux-amd64-musl > pier-agent-linux-amd64-musl.sha256
+          ls -lh pier-agent-linux-amd64-musl
+
+      - name: Attach musl agent to latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          prerelease: true
+          files: |
+            pier-agent-linux-amd64-musl
+            pier-agent-linux-amd64-musl.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
