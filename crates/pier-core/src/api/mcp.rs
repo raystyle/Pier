@@ -1,0 +1,278 @@
+//! Pier MCP server — API 操作面的 Model Context Protocol 投影。
+//!
+//! 挂载在 `/api/v1/mcp`(Streamable HTTP 单端点),鉴权复用 protected 路由层
+//! (session cookie / Bearer API token / X-Pier-Peer-Token 三轨同现有面)。
+//!
+//! 工具体 = 直接调用既有 axum handler(State<SharedState> 直传,零自代理零重写)。
+//! MVP 工具集:resources / stacks / containers / domains / servers / system /
+//! proxy / registries / backups / alerts 十面核心操作。
+
+use crate::state::SharedState;
+use axum::extract::{Query, State};
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::schemars;
+use rmcp::tool;
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+};
+
+// ────────────────────────── 工具参数 schema ──────────────────────────
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ContainerIdParams {
+    /// 容器 id(前缀可)
+    pub id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct StackIdParams {
+    /// 栈 id
+    pub id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct RegistryTestParams {
+    /// registry id
+    pub id: String,
+}
+
+/// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
+/// 工具体内合成 Owner 等效身份(与 peer-token 请求同档)。
+fn mcp_owner_user() -> crate::auth::middleware::AuthUser {
+    use crate::auth::middleware::AuthUser;
+    use crate::auth::rbac::roles::GlobalRole;
+    AuthUser {
+        id: "mcp".into(),
+        username: "mcp-endpoint".into(),
+        role: "owner".into(),
+        global_role: GlobalRole::Owner,
+        session_id: String::new(),
+        is_peer: false,
+    }
+}
+
+// ────────────────────────── MCP handler ──────────────────────────
+
+#[derive(Clone)]
+pub struct PierMcp {
+    pub state: SharedState,
+}
+
+#[rmcp::tool_router(server_handler)]
+impl PierMcp {
+    // ── 只读全景 ──
+
+    #[tool(description = "列出所有 Docker 容器(全机):id/名称/镜像/状态")]
+    async fn containers_list(&self) -> Result<String, String> {
+        let r = crate::api::containers::list(
+            State(self.state.clone()),
+            Query(crate::api::containers::ListParams { all: false }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出所有 compose 栈:id/名称/状态/服务")]
+    async fn stacks_list(&self) -> Result<String, String> {
+        let r = crate::api::compose::list(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出所有服务器(agent 面):名称/心跳/状态")]
+    async fn servers_list(&self) -> Result<String, String> {
+        let r = crate::api::servers::list(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出所有已归档域名:domain/service/dns/ssl 状态")]
+    async fn domains_list(&self) -> Result<String, String> {
+        let r = crate::api::domains::list(
+            State(self.state.clone()),
+            axum::Extension(mcp_owner_user()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出 daemon 本机镜像(id/tag/大小)")]
+    async fn images_list(&self) -> Result<String, String> {
+        let r = crate::api::images::list(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出已登记的镜像仓库(registry)及连接状态")]
+    async fn registries_list(&self) -> Result<String, String> {
+        let r = crate::api::registries::list(
+            State(self.state.clone()),
+            Query(crate::api::registries::ListQuery { project_id: None, global: Some(true) }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "系统信息:版本/docker/disk-usage/metrics 汇总")]
+    async fn system_info(&self) -> Result<String, String> {
+        let r = crate::api::system::info(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "反代(Traefik)状态:运行版本/启用态/配置")]
+    async fn proxy_status(&self) -> Result<String, String> {
+        let r = crate::api::proxy::status(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出备份(全部)")]
+    async fn backups_list(&self) -> Result<String, String> {
+        let r = crate::api::backups::list_all_backups(
+            State(self.state.clone()),
+            Query(crate::api::backups::ListAllBackupsQuery { limit: 100 }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出告警规则")]
+    async fn alerts_list(&self) -> Result<String, String> {
+        let r = crate::api::alerts::list(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    // ── 容器操作 ──
+
+    #[tool(description = "启动容器")]
+    async fn container_start(
+        &self,
+        Parameters(ContainerIdParams { id }): Parameters<ContainerIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::containers::start(State(self.state.clone()), axum::extract::Path(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "停止容器")]
+    async fn container_stop(
+        &self,
+        Parameters(ContainerIdParams { id }): Parameters<ContainerIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::containers::stop(State(self.state.clone()), axum::extract::Path(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "重启容器")]
+    async fn container_restart(
+        &self,
+        Parameters(ContainerIdParams { id }): Parameters<ContainerIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::containers::restart(State(self.state.clone()), axum::extract::Path(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "读容器日志(尾部 100 行,文本)")]
+    async fn container_logs(
+        &self,
+        Parameters(ContainerIdParams { id }): Parameters<ContainerIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::containers::logs(
+            State(self.state.clone()),
+            axum::extract::Path(id),
+            Query(crate::api::containers::LogParams { tail: 100, timestamps: false }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    // ── 栈操作 ──
+
+    #[tool(description = "部署(或更新)compose 栈")]
+    async fn stack_deploy(
+        &self,
+        Parameters(StackIdParams { id }): Parameters<StackIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::compose::deploy(State(self.state.clone()), axum::extract::Path(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "下线 compose 栈(容器停删,卷按现语义)")]
+    async fn stack_down(
+        &self,
+        Parameters(StackIdParams { id }): Parameters<StackIdParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::compose::down(State(self.state.clone()), axum::extract::Path(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    // ── registry ──
+
+    #[tool(description = "测试 registry 连接(探测镜像可达性;可选指定 image)")]
+    async fn registry_test(
+        &self,
+        Parameters(RegistryTestParams { id }): Parameters<RegistryTestParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::registries::test(
+            State(self.state.clone()),
+            axum::extract::Path(id),
+            Query(crate::api::registries::TestQuery { image: None }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+}
+
+// ────────────────────────── 响应转文本 ──────────────────────────
+
+/// axum IntoResponse 结果 → 纯文本(MCP 工具输出走 text 内容块)。
+/// 这些 handler 均为即时 JSON,无流。
+fn body_to_text<R: axum::response::IntoResponse>(resp: R) -> String {
+    let body = resp.into_response().into_body();
+    let bytes = futures_executor::block_on(async {
+        use http_body_util::BodyExt;
+        body.collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default()
+    });
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+// ────────────────────────── 挂载 ──────────────────────────
+
+/// 构建 /api/v1/mcp 端点的 Tower service(挂 protected 层,三轨鉴权同现面)。
+pub fn mcp_route(state: SharedState) -> axum::Router<SharedState> {
+    let config = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true);
+    let svc = StreamableHttpService::new(
+        move || Ok(PierMcp { state: state.clone() }),
+        LocalSessionManager::default().into(),
+        config,
+    );
+    axum::Router::new().route_service("/mcp", svc)
+}

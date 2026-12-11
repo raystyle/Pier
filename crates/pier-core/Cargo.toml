@@ -10,6 +10,10 @@ name = "pier"
 path = "src/main.rs"
 
 [dependencies]
+# MCP server (Model Context Protocol, streamable HTTP)
+rmcp = { version = "3.13", features = ["server", "transport-streamable-http-server"] }
+futures-executor = "0.3"
+
 # Async
 tokio = { workspace = true }
 

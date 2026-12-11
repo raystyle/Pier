@@ -26,6 +26,7 @@ pub mod grants;
 pub mod images;
 pub mod install;
 pub mod invitations;
+pub mod mcp;
 pub mod migration;
 pub mod pgdata_repair;
 // Note: `networks` (plural) is the Docker-networks management API.
@@ -195,6 +196,9 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         );
 
     let protected = Router::new()
+        // MCP server (Model Context Protocol) — /api/v1/mcp, streamable HTTP.
+        // 鉴权三轨同本层(session cookie / Bearer token / X-Pier-Peer-Token)。
+        .nest("/mcp", mcp::mcp_route(state.clone()))
         // Auth
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session", get(auth::session_check))
