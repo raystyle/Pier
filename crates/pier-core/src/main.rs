@@ -19,6 +19,7 @@ mod proxy;
 mod registry;
 mod s3;
 mod scheduler;
+mod sessions;
 mod state;
 mod sysmetrics;
 mod tasks;
