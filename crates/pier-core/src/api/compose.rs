@@ -15,6 +15,8 @@ pub struct CreateStackRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateStackRequest {
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub yaml: String,
     /// When true, apply the new YAML to the running stack (writes compose + .env
     /// to disk and runs `docker compose up`). Defaults to false — same opt-in
@@ -31,7 +33,7 @@ pub async fn list(State(state): State<SharedState>) -> AppResult<impl IntoRespon
         .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
 
     let mut stmt = db.prepare(
-        "SELECT id, name, compose_content, status, created_at FROM services WHERE service_type = 'compose'"
+        "SELECT id, name, compose_content, status, created_at, server_id FROM services WHERE service_type = 'compose'"
     )?;
 
     let stacks: Vec<serde_json::Value> = stmt
@@ -42,6 +44,7 @@ pub async fn list(State(state): State<SharedState>) -> AppResult<impl IntoRespon
                 "has_yaml": row.get::<_, Option<String>>(2)?.is_some(),
                 "status": row.get::<_, String>(3)?,
                 "created_at": row.get::<_, String>(4)?,
+                "server_id": row.get::<_, Option<String>>(5)?,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -87,7 +90,7 @@ pub async fn get(
         .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
 
     let result = db.query_row(
-        "SELECT id, name, compose_content, status FROM services WHERE id = ?1 AND service_type = 'compose'",
+        "SELECT id, name, compose_content, status, server_id FROM services WHERE id = ?1 AND service_type = 'compose'",
         [&id],
         |row| {
             Ok(serde_json::json!({
@@ -95,6 +98,7 @@ pub async fn get(
                 "name": row.get::<_, String>(1)?,
                 "yaml": row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 "status": row.get::<_, String>(3)?,
+                "server_id": row.get::<_, Option<String>>(4)?,
             }))
         },
     ).map_err(|_| AppError::NotFound(crate::i18n::te_args("errors.compose.stack_not_found", &[("id", &id)])))?;
@@ -135,6 +139,34 @@ pub async fn update(
             ))
         })?
     };
+
+    if let Some(server_id) = body
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let db = state
+            .db
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
+        let exists = db
+            .query_row("SELECT 1 FROM servers WHERE id = ?1", [server_id], |_| {
+                Ok(())
+            })
+            .is_ok();
+        if !exists {
+            return Err(AppError::BadRequest(crate::i18n::te_args(
+                "errors.servers.server_not_found",
+                &[("id", server_id)],
+            )));
+        }
+        db.execute(
+            "UPDATE services SET server_id = ?1, updated_at = datetime('now')
+             WHERE id = ?2 AND service_type = 'compose'",
+            rusqlite::params![server_id, id],
+        )?;
+    }
 
     // Inject Pier identity labels (idempotent) so discovery can correlate this
     // stack's containers by pier.service.id. Without this a PUT strips the labels
