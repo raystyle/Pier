@@ -26,6 +26,7 @@ pub mod grants;
 pub mod images;
 pub mod install;
 pub mod invitations;
+pub mod mcp;
 pub mod migration;
 pub mod pgdata_repair;
 // Note: `networks` (plural) is the Docker-networks management API.
@@ -873,6 +874,7 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
                 state.clone(),
                 require_auth,
             ));
+
 
     // Write-federation surface — completely separate auth path
     // (X-Pier-Federation, not sessions/Bearer). Mounted at
