@@ -76,6 +76,12 @@ pub struct AliDnsParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct HsRecordsParams {
+    /// headscale 锚点 SSH 别名(默认 tc-bj)
+    pub host: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TcParams {
     /// 云凭据 label(provider=tencent)
     pub credential: String,
@@ -492,6 +498,25 @@ impl PierMcp {
         let r = crate::api::tencent::instances(
             State(self.state.clone()),
             Query(crate::api::tencent::TcQuery { credential, region }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "HeadScale MagicDNS 记录(内网 DNS 源,type/name/value):host=锚点别名默认 tc-bj"
+    )]
+    async fn headscale_records(
+        &self,
+        Parameters(HsRecordsParams { host }): Parameters<HsRecordsParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::headscale::records(
+            State(self.state.clone()),
+            Query(crate::api::headscale::HsRecordsQuery {
+                host: host.unwrap_or_else(|| "tc-bj".into()),
+                path: "/opt/desk/hs-data/extra-records.json".into(),
+            }),
         )
         .await
         .map_err(|e| e.to_string())?;

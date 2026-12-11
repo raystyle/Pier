@@ -27,6 +27,7 @@ pub mod federation;
 pub mod federation_agent;
 pub mod federation_tokens;
 pub mod grants;
+pub mod headscale;
 pub mod images;
 pub mod install;
 pub mod invitations;
@@ -636,6 +637,9 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         .route("/aliyun/dns/records", get(aliyun::dns_records))
         // Tencent CVM inventory (#10, TC3-HMAC-SHA256 self-signed).
         .route("/tencent/instances", get(tencent::instances))
+        // HeadScale MagicDNS records (#13 source 3, internal DNS over SSH
+        // from the tc-bj anchor — read tier).
+        .route("/headscale/records", get(headscale::records))
         // Cloudflare read surface (zones + DNS records, Bearer API v4).
         .route("/cloudflare/zones", get(cloudflare::zones))
         .route(
