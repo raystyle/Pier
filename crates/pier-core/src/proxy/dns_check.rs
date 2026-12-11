@@ -179,6 +179,20 @@ fn local_server_hosts(db: &rusqlite::Connection) -> Vec<String> {
     ) {
         hosts.push(h);
     }
+    // Tailnet-first:本机 tailscale IPv4(运行时探测,启动序在 tailscaled 后)。
+    // 私网即 tailnet:域名 A 记录指 100.64.x.x 是一等公民,公网 IP 是外联面。
+    if let Ok(out) = std::process::Command::new("tailscale")
+        .arg("ip")
+        .arg("-4")
+        .output()
+    {
+        if out.status.success() {
+            let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !ip.is_empty() {
+                hosts.push(ip);
+            }
+        }
+    }
     hosts.retain(|h| !h.trim().is_empty());
     hosts
 }

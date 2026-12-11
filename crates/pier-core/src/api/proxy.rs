@@ -108,13 +108,24 @@ pub async fn status(State(state): State<SharedState>) -> AppResult<impl IntoResp
         )
         .unwrap_or_default();
 
-    let server_ip = db
-        .query_row(
+    // Tailnet-first:server_ip 优先 tailscale IPv4(私网即 tailnet),
+    // tailscale 不可用才退公网 IP。
+    let tailnet_ip = std::process::Command::new("tailscale")
+        .arg("ip")
+        .arg("-4")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let server_ip = tailnet_ip.unwrap_or_else(|| {
+        db.query_row(
             "SELECT value FROM settings WHERE key = 'server.public_ip'",
             [],
             |row| row.get::<_, String>(0),
         )
-        .unwrap_or_default();
+        .unwrap_or_default()
+    });
 
     let domain_count: i32 = db
         .query_row("SELECT COUNT(*) FROM domains", [], |row| row.get(0))
