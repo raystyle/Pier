@@ -36,6 +36,14 @@ pub struct RegistryTestParams {
     pub id: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AwsInstancesParams {
+    /// 云凭据 label(cloud_credentials 里 provider=aws 的行)
+    pub credential: String,
+    /// 区域覆盖;缺省走凭据行 region,再缺省 us-east-1
+    pub region: Option<String>,
+}
+
 /// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
 /// 工具体内合成 Owner 等效身份(与 peer-token 请求同档)。
 fn mcp_owner_user() -> crate::auth::middleware::AuthUser {
@@ -127,6 +135,20 @@ impl PierMcp {
         let r = crate::api::cloud_creds::list(
             State(self.state.clone()),
             Query(crate::api::cloud_creds::ListQuery { provider: None }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出 AWS Lightsail 主机(名称/IP/状态/blueprint):credential=云凭据 label")]
+    async fn aws_instances_list(
+        &self,
+        Parameters(AwsInstancesParams { credential, region }): Parameters<AwsInstancesParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::aws::instances(
+            State(self.state.clone()),
+            Query(crate::api::aws::AwsListQuery { credential, region }),
         )
         .await
         .map_err(|e| e.to_string())?;

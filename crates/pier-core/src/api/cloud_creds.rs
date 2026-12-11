@@ -236,6 +236,46 @@ pub async fn remove(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+// ────────────────────────── in-process reader ──────────────────────────
+
+/// Decrypted credential for provider consumers (AWS Lightsail client, TAT
+/// signer, …). Never serialized to an HTTP response — module-private type.
+/// provider/options/tier are for later tier enforcement (#9-#11 consumers);
+/// read them as soon as your consumer gates writes.
+pub struct CloudSecret {
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: Option<String>,
+}
+
+/// Load the credential identified by `(provider, label)`; the only sanctioned
+/// plaintext surface. Callers must not log the secret.
+pub fn load_secret(state: &SharedState, provider: &str, label: &str) -> AppResult<CloudSecret> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
+    let (access_key, secret_enc, region): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT access_key, secret_enc, region
+             FROM cloud_credentials
+             WHERE provider = ?1 AND label = ?2",
+            [provider, label],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| AppError::NotFound("credential not found".into()))?;
+
+    let key = crypto::get_secret_key();
+    let secret_key = crypto::decrypt(&secret_enc, &key)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("decrypt secret: {e}")))?;
+
+    Ok(CloudSecret {
+        access_key,
+        secret_key,
+        region,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@ pub mod account;
 pub mod alerts;
 pub mod audit;
 pub mod auth;
+pub mod aws;
 pub mod backups;
 pub mod canvas;
 pub mod catalog;
@@ -621,6 +622,8 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             "/cloud/credentials/{id}",
             put(cloud_creds::update).delete(cloud_creds::remove),
         )
+        // AWS host inventory (Lightsail; read tier only for now).
+        .route("/aws/instances", get(aws::instances))
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),

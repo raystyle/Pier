@@ -87,6 +87,7 @@ reqwest = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-sdk-lightsail = { workspace = true }
 
 # Cron
 cron = { workspace = true }
