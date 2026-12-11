@@ -41,6 +41,9 @@ pub enum ConnState {
 }
 
 #[derive(Debug)]
+/// `Abort` is the operator-driven cancellation reserved for the
+/// persistent-session wave (one-shot exec never aborts mid-backoff).
+#[allow(dead_code)]
 pub enum ConnEvent {
     Connect,
     SshOk,
@@ -77,10 +80,16 @@ impl ConnMachine {
         }
     }
 
+    /// Introspection for the persistent-session wave (drive-loop
+    /// observability); one-shot callers move straight through.
+    #[allow(dead_code)]
     pub fn state(&self) -> &ConnState {
         &self.state
     }
 
+    /// Handle-generation counter — sessions cache binds against it so a
+    /// reconnect invalidates every stale handle.
+    #[allow(dead_code)]
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -155,6 +164,7 @@ impl ConnMachine {
     /// `Broken` entry with a pending BackoffThenRetry is driven by the
     /// timer, not by a spin loop — the transport decides when to emit
     /// `Retry`, this only proves no action is silently dropped.
+    #[allow(dead_code)]
     pub fn is_quiescent(&self) -> bool {
         !matches!(
             self.state,

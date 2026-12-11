@@ -54,6 +54,7 @@ pub mod schedules;
 pub mod security;
 pub mod servers;
 pub mod service_dns;
+pub mod sessions_run;
 pub mod settings_railpack;
 pub mod sops;
 pub mod sources;
@@ -640,6 +641,9 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         // HeadScale MagicDNS records (#13 source 3, internal DNS over SSH
         // from the tc-bj anchor — read tier).
         .route("/headscale/records", get(headscale::records))
+        // Persistent-session one-shot exec (#16 — ConnMachine-driven
+        // retries, russh transport).
+        .route("/sessions/run", post(sessions_run::run))
         // Cloudflare read surface (zones + DNS records, Bearer API v4).
         .route("/cloudflare/zones", get(cloudflare::zones))
         .route(

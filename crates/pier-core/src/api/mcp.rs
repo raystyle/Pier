@@ -82,6 +82,20 @@ pub struct HsRecordsParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SessionRunParams {
+    /// 目标主机(tailnet 名或 IP)
+    pub host: String,
+    /// SSH 用户(默认 ray)
+    pub user: Option<String>,
+    /// 要执行的命令
+    pub command: String,
+    /// 等待输出中出现该子串(run_and_wait 形)
+    pub expect: Option<String>,
+    /// 超时秒(默认 60,上限 600)
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TcParams {
     /// 云凭据 label(provider=tencent)
     pub credential: String,
@@ -516,6 +530,34 @@ impl PierMcp {
             Query(crate::api::headscale::HsRecordsQuery {
                 host: host.unwrap_or_else(|| "tc-bj".into()),
                 path: "/opt/desk/hs-data/extra-records.json".into(),
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "远程执行(tailnet SSH 一发式,断线自动指数退避重试):host+command,可选 expect 等输出、timeout 限秒——管理级动词"
+    )]
+    async fn session_run(
+        &self,
+        Parameters(SessionRunParams {
+            host,
+            user,
+            command,
+            expect,
+            timeout_secs,
+        }): Parameters<SessionRunParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::sessions_run::run(
+            State(self.state.clone()),
+            Json(crate::api::sessions_run::SessionRunRequest {
+                host,
+                user: user.unwrap_or_else(|| "ray".into()),
+                command,
+                expect,
+                timeout_secs: timeout_secs.unwrap_or(60),
             }),
         )
         .await
