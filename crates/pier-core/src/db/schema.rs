@@ -1717,6 +1717,32 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE servers ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
     "#,
+    // Migration 78: Cloud provider credentials (multi-cloud PaaS line, ADR
+    // pier-multi-cloud-paas). One row per (provider, label); secrets are
+    // encrypted with the same app key as registry_credentials. `options_json`
+    // holds provider-specific extras (account id, region set, …) in the clear
+    // — never secrets. Consumers: AWS (#12) via aws-sdk, Aliyun (#9),
+    // Tencent (#10), Cloudflare (#11), and the DNS five-source (#13).
+    // Access tier per row: read / write / destructive (ADR tier model).
+    r#"
+    CREATE TABLE IF NOT EXISTS cloud_credentials (
+        id            TEXT PRIMARY KEY NOT NULL,
+        provider      TEXT NOT NULL,
+        label         TEXT NOT NULL,
+        access_key    TEXT NOT NULL,
+        secret_enc    TEXT NOT NULL,
+        options_json  TEXT,
+        region        TEXT,
+        tier          TEXT NOT NULL DEFAULT 'read',
+        fingerprint   TEXT,
+        created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_creds_provider_label
+        ON cloud_credentials(provider, label);
+    CREATE INDEX IF NOT EXISTS idx_cloud_creds_provider
+        ON cloud_credentials(provider);
+    "#,
 ];
 
 /// One-time cleanup of `port_allocations` rows that repeat a container port.

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backups;
 pub mod canvas;
 pub mod catalog;
+pub mod cloud_creds;
 pub mod compose;
 pub mod containers;
 pub mod databases;
@@ -609,6 +610,17 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             "/registries",
             get(registries::list).post(registries::create),
         )
+        // Cloud provider credentials (multi-cloud PaaS line — AWS/Aliyun/
+        // Tencent/Cloudflare + DNS five-source). Secrets never leave the
+        // server; responses carry only id/label/fingerprint.
+        .route(
+            "/cloud/credentials",
+            get(cloud_creds::list).post(cloud_creds::create),
+        )
+        .route(
+            "/cloud/credentials/{id}",
+            put(cloud_creds::update).delete(cloud_creds::remove),
+        )
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),
@@ -874,7 +886,6 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
                 state.clone(),
                 require_auth,
             ));
-
 
     // Write-federation surface — completely separate auth path
     // (X-Pier-Federation, not sessions/Bearer). Mounted at

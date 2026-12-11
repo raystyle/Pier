@@ -91,12 +91,10 @@ impl PierMcp {
 
     #[tool(description = "列出所有已归档域名:domain/service/dns/ssl 状态")]
     async fn domains_list(&self) -> Result<String, String> {
-        let r = crate::api::domains::list(
-            State(self.state.clone()),
-            axum::Extension(mcp_owner_user()),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let r =
+            crate::api::domains::list(State(self.state.clone()), axum::Extension(mcp_owner_user()))
+                .await
+                .map_err(|e| e.to_string())?;
         Ok(body_to_text(r))
     }
 
@@ -112,7 +110,23 @@ impl PierMcp {
     async fn registries_list(&self) -> Result<String, String> {
         let r = crate::api::registries::list(
             State(self.state.clone()),
-            Query(crate::api::registries::ListQuery { project_id: None, global: Some(true) }),
+            Query(crate::api::registries::ListQuery {
+                project_id: None,
+                global: Some(true),
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "列出云凭据(aws/aliyun/tencent/cloudflare):provider/label/tier/指纹——不回明文"
+    )]
+    async fn cloud_credentials_list(&self) -> Result<String, String> {
+        let r = crate::api::cloud_creds::list(
+            State(self.state.clone()),
+            Query(crate::api::cloud_creds::ListQuery { provider: None }),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -197,7 +211,10 @@ impl PierMcp {
         let r = crate::api::containers::logs(
             State(self.state.clone()),
             axum::extract::Path(id),
-            Query(crate::api::containers::LogParams { tail: 100, timestamps: false }),
+            Query(crate::api::containers::LogParams {
+                tail: 100,
+                timestamps: false,
+            }),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -293,15 +310,19 @@ pub fn mcp_public_router(state: SharedState) -> axum::Router<SharedState> {
 }
 
 fn mcp_router_with_hosts(state: SharedState, hosts: Vec<String>) -> axum::Router<SharedState> {
-    use axum::middleware::from_fn_with_state;
     use crate::auth::middleware::require_auth;
+    use axum::middleware::from_fn_with_state;
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_allowed_hosts(hosts);
     let state_for_auth = state.clone();
     let svc = StreamableHttpService::new(
-        move || Ok(PierMcp { state: state.clone() }),
+        move || {
+            Ok(PierMcp {
+                state: state.clone(),
+            })
+        },
         LocalSessionManager::default().into(),
         config,
     );
