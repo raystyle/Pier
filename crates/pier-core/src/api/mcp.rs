@@ -76,6 +76,14 @@ pub struct AliDnsParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct TcParams {
+    /// 云凭据 label(provider=tencent)
+    pub credential: String,
+    /// 区域(如 ap-beijing;缺省走凭据行)
+    pub region: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct VaultParams {
     /// 云凭据 label(provider=vault;secret 即 Vault token)
     pub credential: String,
@@ -468,6 +476,22 @@ impl PierMcp {
         let r = crate::api::aliyun::dns_records(
             State(self.state.clone()),
             Query(crate::api::aliyun::AliDnsQuery { credential, domain }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "列出腾讯云 CVM 主机(instance_id/名称/状态/IP/OS):credential=云凭据 label"
+    )]
+    async fn tencent_instances(
+        &self,
+        Parameters(TcParams { credential, region }): Parameters<TcParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::tencent::instances(
+            State(self.state.clone()),
+            Query(crate::api::tencent::TcQuery { credential, region }),
         )
         .await
         .map_err(|e| e.to_string())?;

@@ -60,6 +60,7 @@ pub mod system;
 pub mod system_logs;
 pub mod tailscale;
 pub mod tasks;
+pub mod tencent;
 pub mod tokens;
 pub mod users;
 pub mod vault;
@@ -633,6 +634,8 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         // self-signed read tier).
         .route("/aliyun/instances", get(aliyun::instances))
         .route("/aliyun/dns/records", get(aliyun::dns_records))
+        // Tencent CVM inventory (#10, TC3-HMAC-SHA256 self-signed).
+        .route("/tencent/instances", get(tencent::instances))
         // Cloudflare read surface (zones + DNS records, Bearer API v4).
         .route("/cloudflare/zones", get(cloudflare::zones))
         .route(

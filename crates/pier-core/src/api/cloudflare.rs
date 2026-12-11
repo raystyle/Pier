@@ -1,9 +1,10 @@
 //! Cloudflare surface (multi-cloud PaaS line, ADR pier-multi-cloud-paas #11
-//! + first DNS source of #13). Bearer-token calls straight to the CF API
-//! v4 with `reqwest` — same shape as the Bunny.net client. The
-//! `cloudflare-rs` crate was evaluated at design time but its generated
-//! bindings pull far more surface than the endpoints the fleet matrix
-//! needs.
+//! + first DNS source of #13).
+//!
+//! Bearer-token calls straight to the CF API v4 with `reqwest` — same
+//! shape as the Bunny.net client. The `cloudflare-rs` crate was evaluated
+//! at design time but its generated bindings pull far more surface than
+//! the endpoints the fleet matrix needs.
 //!
 //! Read: `zones`, per-zone `dns_records`. Write (record create/update)
 //! and destructive (record delete) are gated by the credential row's tier
