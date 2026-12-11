@@ -59,6 +59,7 @@ pub mod system_logs;
 pub mod tasks;
 pub mod tokens;
 pub mod users;
+pub mod vault;
 pub mod webhooks;
 
 use std::sync::Arc;
@@ -631,6 +632,11 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             "/cloudflare/zones/{zone}/records",
             get(cloudflare::dns_records),
         )
+        // Vault hot-store read surface (health/keys/metadata — no values,
+        // MCP red line from the credential discipline).
+        .route("/vault/status", get(vault::status))
+        .route("/vault/keys", get(vault::keys))
+        .route("/vault/keys/{*path}", get(vault::key_metadata))
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),

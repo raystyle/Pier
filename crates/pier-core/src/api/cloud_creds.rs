@@ -18,7 +18,7 @@ use crate::crypto;
 use crate::error::{AppError, AppResult};
 use crate::state::SharedState;
 
-pub const PROVIDERS: &[&str] = &["aws", "aliyun", "tencent", "cloudflare"];
+pub const PROVIDERS: &[&str] = &["aws", "aliyun", "tencent", "cloudflare", "vault"];
 pub const TIERS: &[&str] = &["read", "write", "destructive"];
 
 #[derive(Deserialize)]
@@ -239,13 +239,15 @@ pub async fn remove(
 // ────────────────────────── in-process reader ──────────────────────────
 
 /// Decrypted credential for provider consumers (AWS Lightsail client, TAT
-/// signer, …). Never serialized to an HTTP response — module-private type.
-/// provider/options/tier are for later tier enforcement (#9-#11 consumers);
-/// read them as soon as your consumer gates writes.
+/// signer, Vault token, …). Never serialized to an HTTP response —
+/// module-private type.
 pub struct CloudSecret {
     pub access_key: String,
     pub secret_key: String,
     pub region: Option<String>,
+    /// Provider extras in the clear (e.g. vault api_addr under `address`) —
+    /// never secrets.
+    pub options: serde_json::Value,
 }
 
 /// Load the credential identified by `(provider, label)`; the only sanctioned
@@ -255,24 +257,33 @@ pub fn load_secret(state: &SharedState, provider: &str, label: &str) -> AppResul
         .db
         .lock()
         .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
-    let (access_key, secret_enc, region): (String, String, Option<String>) = db
+    let (access_key, secret_enc, region, options_json): (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = db
         .query_row(
-            "SELECT access_key, secret_enc, region
+            "SELECT access_key, secret_enc, region, options_json
              FROM cloud_credentials
              WHERE provider = ?1 AND label = ?2",
             [provider, label],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .map_err(|_| AppError::NotFound("credential not found".into()))?;
 
     let key = crypto::get_secret_key();
     let secret_key = crypto::decrypt(&secret_enc, &key)
         .map_err(|e| AppError::Internal(anyhow::anyhow!("decrypt secret: {e}")))?;
+    let options = options_json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::json!({}));
 
     Ok(CloudSecret {
         access_key,
         secret_key,
         region,
+        options,
     })
 }
 

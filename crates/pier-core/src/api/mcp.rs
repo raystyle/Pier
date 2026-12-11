@@ -58,6 +58,16 @@ pub struct CfRecordsParams {
     pub zone: String,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct VaultParams {
+    /// 云凭据 label(provider=vault;secret 即 Vault token)
+    pub credential: String,
+    /// KV v2 mount 点(默认 secret)
+    pub mount: Option<String>,
+    /// 列子路径(空=mount 根;尾 / 表示目录)
+    pub path: Option<String>,
+}
+
 /// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
 /// 工具体内合成 Owner 等效身份(与 peer-token 请求同档)。
 fn mcp_owner_user() -> crate::auth::middleware::AuthUser {
@@ -192,6 +202,71 @@ impl PierMcp {
             State(self.state.clone()),
             axum::extract::Path(zone.clone()),
             Query(crate::api::cloudflare::CfRecordsQuery { credential }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "Vault 热端状态:sealed/standby/version/cluster——不读值")]
+    async fn vault_status(
+        &self,
+        Parameters(VaultParams { credential, .. }): Parameters<VaultParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::vault::status(
+            State(self.state.clone()),
+            Query(crate::api::vault::VaultQuery {
+                credential,
+                mount: "secret".into(),
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列 Vault KV2 键名(只名不值;尾 / 是目录)——MCP 红线:值永不出库")]
+    async fn vault_keys(
+        &self,
+        Parameters(VaultParams {
+            credential,
+            mount,
+            path,
+        }): Parameters<VaultParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::vault::keys(
+            State(self.state.clone()),
+            Query(crate::api::vault::VaultListQuery {
+                credential,
+                mount: mount.unwrap_or_else(|| "secret".into()),
+                path: path.unwrap_or_default(),
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "Vault 单键元数据:版本表/时间戳/删除态——值不读")]
+    async fn vault_key_metadata(
+        &self,
+        Parameters(VaultParams {
+            credential,
+            mount,
+            path,
+        }): Parameters<VaultParams>,
+    ) -> Result<String, String> {
+        let key_path = path.unwrap_or_default();
+        if key_path.trim_matches('/').is_empty() {
+            return Err("path required".into());
+        }
+        let r = crate::api::vault::key_metadata(
+            State(self.state.clone()),
+            axum::extract::Path(key_path),
+            Query(crate::api::vault::VaultQuery {
+                credential,
+                mount: mount.unwrap_or_else(|| "secret".into()),
+            }),
         )
         .await
         .map_err(|e| e.to_string())?;
