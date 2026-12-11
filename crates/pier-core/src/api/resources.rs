@@ -545,7 +545,7 @@ fn spawn_compose_deploy(
 /// a remote agent over the pinned-TLS channel. For remote, mesh `extra_hosts`
 /// are injected on the core first (the agent's deploy endpoint only runs
 /// `docker compose up` on the YAML it receives). Returns the deploy stdout.
-async fn deploy_to_target(
+pub(crate) async fn deploy_to_target(
     state: &SharedState,
     conn: &crate::api::servers::AgentConn,
     service_id: &str,

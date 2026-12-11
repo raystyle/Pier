@@ -122,15 +122,15 @@ pub async fn update(
     // Fetch the target compose service first, so we have its name (for the stack
     // dir) and catalog_id (for label injection), and a clean 404 if it doesn't
     // exist or isn't a compose service.
-    let (name, catalog_id): (String, Option<String>) = {
+    let (name, catalog_id, server_id): (String, Option<String>, Option<String>) = {
         let db = state
             .db
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
         db.query_row(
-            "SELECT name, catalog_id FROM services WHERE id = ?1 AND service_type = 'compose'",
+            "SELECT name, catalog_id, server_id FROM services WHERE id = ?1 AND service_type = 'compose'",
             [&id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|_| {
             AppError::NotFound(crate::i18n::te_args(
@@ -198,10 +198,14 @@ pub async fn update(
         return Ok(Json(serde_json::json!({"ok": true})));
     }
 
-    // Apply to the running stack. Use the `pier-{slug}` stack-name convention
-    // that create_compose / write_env_file / persist_container_name use — a
-    // docker-compose resource lives in stacks/pier-{slug}/, not stacks/{name}/.
-    let stack_name = format!("pier-{}", name.to_lowercase().replace(' ', "-"));
+    // Apply to the running stack. The stack name is the raw `services.name` —
+    // the same value `deploy` passes and the same one the stack directory on
+    // disk is named after (`data/stacks/<name>`, see
+    // `docker::compose::stacks_dir`). The old `pier-{slug}` here was the odd one
+    // out: it derived a *different* directory and a different compose project,
+    // so a redeploy recreated the containers `deploy` had brought up instead of
+    // updating them (and left the real stack dir untouched).
+    let stack_name = name.clone();
 
     let auth_map = state
         .db
@@ -215,9 +219,20 @@ pub async fn update(
         Some(auth_map)
     };
 
-    // deploy_service_stack materializes .env + docker-compose.yml on disk and
-    // runs `docker compose up`, so DB and disk end up consistent.
-    let result = docker::deploy_service_stack(&state, &id, &stack_name, &yaml, auth).await;
+    // Same routing as `deploy`. Local path: deploy_service_stack materializes
+    // .env + docker-compose.yml on disk and runs `docker compose up`, so DB and
+    // disk end up consistent. Remote path: the agent channel
+    // (`resources::deploy_to_target`, which also injects mesh `extra_hosts`).
+    let result = if routes_to_local(server_id.as_deref()) {
+        docker::deploy_service_stack(&state, &id, &stack_name, &yaml, auth)
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("Redeploy failed: {e}")))
+    } else {
+        let conn =
+            crate::api::servers::get_server_info(&state, server_id.as_deref().unwrap_or_default())?;
+        crate::api::resources::deploy_to_target(&state, &conn, &id, &stack_name, &yaml, auth, None)
+            .await
+    };
     if result.is_ok() {
         // Record the real docker-compose container name and re-sync ports so the
         // Logs tab and API reflect the updated stack.
@@ -235,7 +250,7 @@ pub async fn update(
             rusqlite::params![status, id],
         );
     }
-    result.map_err(|e| AppError::Internal(anyhow::anyhow!("Redeploy failed: {e}")))?;
+    result?;
 
     Ok(Json(serde_json::json!({"ok": true, "redeployed": true})))
 }
@@ -245,15 +260,21 @@ pub async fn deploy(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> AppResult<impl IntoResponse> {
-    let (name, yaml) = {
+    let (name, yaml, server_id) = {
         let db = state
             .db
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
         db.query_row(
-            "SELECT name, compose_content FROM services WHERE id = ?1 AND service_type = 'compose'",
+            "SELECT name, compose_content, server_id FROM services WHERE id = ?1 AND service_type = 'compose'",
             [&id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
         .map_err(|_| {
             AppError::NotFound(crate::i18n::te_args(
@@ -278,7 +299,18 @@ pub async fn deploy(
         Some(auth_map)
     };
 
-    let output = docker::deploy_service_stack(&state, &id, &name, &yaml, auth).await?;
+    // Route by the stack's binding: a stack bound to a remote server runs its
+    // compose there, over the agent channel. Running it in-process regardless of
+    // `server_id` was the core bug — the absolute stack dir resolved locally
+    // doesn't exist for a stack that lives on another host (HTTP 500).
+    let output = if routes_to_local(server_id.as_deref()) {
+        docker::deploy_service_stack(&state, &id, &name, &yaml, auth).await?
+    } else {
+        let conn =
+            crate::api::servers::get_server_info(&state, server_id.as_deref().unwrap_or_default())?;
+        crate::api::resources::deploy_to_target(&state, &conn, &id, &name, &yaml, auth, None)
+            .await?
+    };
 
     // Populate port_allocations / services.port from the compose `ports:` so
     // this standalone stack reports its ports like every other deploy path.
@@ -374,6 +406,16 @@ pub async fn remove(
     Ok(Json(serde_json::json!({"ok": true, "action": "removed"})))
 }
 
+/// Does this stack run its compose on *this* core?
+///
+/// `services.server_id` is tri-state: NULL/blank (never bound), the literal
+/// `local` (bound to core), or a `servers.id` (bound to that agent). Only the
+/// first two keep the in-process docker path; anything else must go over the
+/// agent channel.
+fn routes_to_local(server_id: Option<&str>) -> bool {
+    matches!(server_id.map(str::trim), None | Some("") | Some("local"))
+}
+
 /// Trim a request-body `server_id` into the value written to `services.server_id`:
 /// blank after trim means unbind (SQL NULL), otherwise bind the trimmed id.
 fn normalize_server_id(raw: &str) -> Option<&str> {
@@ -383,7 +425,7 @@ fn normalize_server_id(raw: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_server_id;
+    use super::{normalize_server_id, routes_to_local};
 
     #[test]
     fn normalize_server_id_maps_blank_to_unbind() {
@@ -396,5 +438,25 @@ mod tests {
     fn normalize_server_id_keeps_and_trims_binding() {
         assert_eq!(normalize_server_id("srv-1"), Some("srv-1"));
         assert_eq!(normalize_server_id("  srv-1 "), Some("srv-1"));
+    }
+
+    #[test]
+    fn routes_to_local_for_unbound_and_local_bindings() {
+        // Unbound (NULL / blank) and the `local` sentinel keep the in-process
+        // docker path — pier-map / ch-mcp deploy on core exactly as before.
+        assert!(routes_to_local(None));
+        assert!(routes_to_local(Some("")));
+        assert!(routes_to_local(Some("   ")));
+        assert!(routes_to_local(Some("local")));
+        assert!(routes_to_local(Some(" local ")));
+    }
+
+    #[test]
+    fn routes_to_agent_for_real_server_binding() {
+        // A real `servers.id` must NOT run docker compose on core.
+        assert!(!routes_to_local(Some("srv-1")));
+        assert!(!routes_to_local(Some(
+            "0d1a3f7e-2b44-4c8e-9f11-5a6b7c8d9e0f"
+        )));
     }
 }
