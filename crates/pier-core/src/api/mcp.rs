@@ -68,6 +68,12 @@ pub struct VaultParams {
     pub path: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SopsKeysParams {
+    /// 密文文件路径(默认 ~/.ccoe/vault.yaml;限 vault 文件面)
+    pub path: Option<String>,
+}
+
 /// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
 /// 工具体内合成 Owner 等效身份(与 peer-token 请求同档)。
 fn mcp_owner_user() -> crate::auth::middleware::AuthUser {
@@ -267,6 +273,22 @@ impl PierMcp {
                 credential,
                 mount: mount.unwrap_or_else(|| "secret".into()),
             }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "列 SOPS 冷源密文键名+指纹(默认 ~/.ccoe/vault.yaml)——值不解密,管道面归消费者"
+    )]
+    async fn sops_keys(
+        &self,
+        Parameters(SopsKeysParams { path }): Parameters<SopsKeysParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::sops::keys(
+            State(self.state.clone()),
+            Query(crate::api::sops::SopsKeysQuery { path }),
         )
         .await
         .map_err(|e| e.to_string())?;

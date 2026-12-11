@@ -53,6 +53,7 @@ pub mod security;
 pub mod servers;
 pub mod service_dns;
 pub mod settings_railpack;
+pub mod sops;
 pub mod sources;
 pub mod system;
 pub mod system_logs;
@@ -637,6 +638,10 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         .route("/vault/status", get(vault::status))
         .route("/vault/keys", get(vault::keys))
         .route("/vault/keys/{*path}", get(vault::key_metadata))
+        // SOPS cold-store read surface (ciphertext key names + fingerprints;
+        // decryption stays pipe-level on the consumer host).
+        .route("/sops/keys", get(sops::keys))
+        .route("/sops/keys/{key}", get(sops::key_metadata))
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),
