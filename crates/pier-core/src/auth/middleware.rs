@@ -24,7 +24,11 @@ pub const PEER_TOKEN_HEADER: &str = "X-Pier-Peer-Token";
 /// `/login`. Pulled out of the middleware so it can be unit-tested without
 /// constructing a full `Request`.
 fn is_api_path(full_path: &str) -> bool {
-    full_path.starts_with("/api/") || full_path.starts_with("/registry/")
+    full_path.starts_with("/api/")
+        || full_path.starts_with("/registry/")
+        // MCP endpoint (streamable HTTP, JSON-RPC): API surface semantics —
+        // 401 on failure, accept X-Pier-Peer-Token like /api/*.
+        || full_path.starts_with("/mcp")
 }
 
 /// Extract the bearer value from an `Authorization: Bearer …` header.
