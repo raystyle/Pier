@@ -440,6 +440,12 @@ fn container_item_json(c: &bollard::models::ContainerSummary) -> serde_json::Val
             .map(|s| format!("{s:?}").to_lowercase())
             .unwrap_or_else(|| "unknown".to_string()),
         "status": c.status.as_deref().unwrap_or(""),
+        "project": c
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("com.docker.compose.project"))
+            .cloned()
+            .unwrap_or_default(),
     })
 }
 
@@ -1529,7 +1535,7 @@ mod tests {
         }
     }
 
-    /// Contract: `/api/v1/agent/containers` must serialize exactly the five
+    /// Contract: `/api/v1/agent/containers` must serialize exactly the six
     /// keys core's local branch emits, with `names` joined into a string and
     /// `state` lowercased to match the UI's `c.state === 'running'` check.
     /// Core relays the agent's JSON straight to the UI, so any drift here
@@ -1553,10 +1559,11 @@ mod tests {
                 "image": "nginx:1.27",
                 "state": "running",
                 "status": "Up 2 hours",
+                "project": "",
             })
         );
         // Field order is irrelevant on the wire (serde_json's default map is
-        // sorted), but the key SET must be exact — pin the five names, no
+        // sorted), but the key SET must be exact — pin the six names, no
         // more, no fewer.
         let mut keys: Vec<&str> = item
             .as_object()
@@ -1565,7 +1572,7 @@ mod tests {
             .map(|k| k.as_str())
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["id", "image", "names", "state", "status"]);
+        assert_eq!(keys, ["id", "image", "names", "project", "state", "status"]);
         // Empty summary degrades to empty strings, never null/array — the
         // remote branch must mirror the local branch's unwraps exactly.
         let empty = container_item_json(&bollard::models::ContainerSummary::default());
@@ -1574,5 +1581,35 @@ mod tests {
         // Unknown state must be the same sentinel the canonical core lister
         // uses ("unknown"), not "none" or the Debug string "Some(EMPTY)".
         assert_eq!(empty["state"], serde_json::json!("unknown"));
+    }
+
+    #[test]
+    fn container_json_project_empty_without_compose_label() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert("helper".to_string(), "x".to_string());
+        let summary = bollard::models::ContainerSummary {
+            labels: Some(labels),
+            ..Default::default()
+        };
+        let item = container_item_json(&summary);
+        assert_eq!(item["project"], serde_json::json!(""));
+        assert!(item["project"].is_string());
+    }
+
+    #[test]
+    fn container_json_project_from_compose_label() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(
+            "com.docker.compose.project".to_string(),
+            "brain".to_string(),
+        );
+        let summary = bollard::models::ContainerSummary {
+            labels: Some(labels),
+            ..Default::default()
+        };
+        assert_eq!(
+            container_item_json(&summary)["project"],
+            serde_json::json!("brain")
+        );
     }
 }

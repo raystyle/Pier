@@ -968,12 +968,22 @@ struct RemoteStack {
     status: String,
 }
 
-fn aggregate_stack_status(stack_name: &str, containers: &[(String, String)]) -> StackHealth {
-    let prefix = format!("{stack_name}-");
+fn aggregate_stack_status(
+    stack_name: &str,
+    containers: &[(String, String, String)],
+) -> StackHealth {
+    let lower = stack_name.to_lowercase();
+    let prefix = format!("{lower}-");
     let mut total = 0usize;
     let mut running = 0usize;
-    for (name, state) in containers {
-        if name.trim_start_matches('/').starts_with(&prefix) {
+    for (name, state, project) in containers {
+        let hit = if project.is_empty() {
+            let name = name.trim_start_matches('/').to_lowercase();
+            name == lower || name.starts_with(&prefix)
+        } else {
+            project == stack_name
+        };
+        if hit {
             total += 1;
             if state == "running" {
                 running += 1;
@@ -989,6 +999,18 @@ fn aggregate_stack_status(stack_name: &str, containers: &[(String, String)]) -> 
     }
 }
 
+fn next_stack_status(
+    current: &str,
+    stack_name: &str,
+    containers: &[(String, String, String)],
+) -> Option<&'static str> {
+    if current == "deploying" {
+        return None;
+    }
+    let next = aggregate_stack_status(stack_name, containers);
+    (next.as_str() != current).then(|| next.as_str())
+}
+
 fn compose_stack_name(name: &str) -> String {
     format!("pier-{}", name.to_lowercase().replace(' ', "-"))
 }
@@ -996,7 +1018,7 @@ fn compose_stack_name(name: &str) -> String {
 async fn fetch_agent_containers(
     state: &SharedState,
     server_id: &str,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<(String, String, String)>, String> {
     let conn = get_server_info(state, server_id).map_err(|e| e.to_string())?;
     let url = format!(
         "https://{}/api/v1/agent/containers",
@@ -1030,7 +1052,8 @@ async fn fetch_agent_containers(
                         .find(|n| !n.is_empty())?
                         .to_string();
                     let state = c["state"].as_str().unwrap_or("unknown").to_string();
-                    Some((name, state))
+                    let project = c["project"].as_str().unwrap_or("").to_string();
+                    Some((name, state, project))
                 })
                 .collect()
         })
@@ -1110,12 +1133,8 @@ async fn sync_remote_stack_status(state: &SharedState, failures: &mut HashMap<St
                 let changes: Vec<(String, String)> = stacks
                     .iter()
                     .filter_map(|s| {
-                        if s.status == "deploying" {
-                            return None;
-                        }
-                        let next = aggregate_stack_status(&s.stack_name, &containers);
-                        (next.as_str() != s.status)
-                            .then(|| (s.id.clone(), next.as_str().to_string()))
+                        next_stack_status(&s.status, &s.stack_name, &containers)
+                            .map(|next| (s.id.clone(), next.to_string()))
                     })
                     .collect();
                 for s in &stacks {
@@ -2252,8 +2271,12 @@ fn hb_utc(v: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn c(name: &str, state: &str) -> (String, String) {
-        (name.to_string(), state.to_string())
+    fn c(name: &str, state: &str) -> (String, String, String) {
+        (name.to_string(), state.to_string(), String::new())
+    }
+
+    fn p(project: &str, name: &str, state: &str) -> (String, String, String) {
+        (name.to_string(), state.to_string(), project.to_string())
     }
 
     #[test]
@@ -2309,5 +2332,72 @@ mod tests {
             aggregate_stack_status("pier-app", &containers),
             StackHealth::Running
         );
+    }
+
+    #[test]
+    fn stack_health_project_match_running() {
+        let containers = vec![
+            p("ccoe-brain", "brain", "running"),
+            p("pier-app", "pier-app-web-1", "exited"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("ccoe-brain", &containers),
+            StackHealth::Running
+        );
+    }
+
+    #[test]
+    fn stack_health_project_match_degraded_when_partial() {
+        let containers = vec![
+            p("pier-app", "pier-app-web-1", "running"),
+            p("pier-app", "pier-app-db-1", "exited"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Degraded
+        );
+    }
+
+    #[test]
+    fn stack_health_project_match_stopped_when_all_down() {
+        let containers = vec![
+            p("pier-app", "pier-app-web-1", "exited"),
+            p("pier-app", "pier-app-db-1", "exited"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Stopped
+        );
+    }
+
+    #[test]
+    fn stack_health_falls_back_to_name_without_project() {
+        let containers = vec![
+            c("pier-app-web-1", "running"),
+            c("pier-app-db-1", "running"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Running
+        );
+        let exact = vec![c("pier-app", "running")];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &exact),
+            StackHealth::Running
+        );
+    }
+
+    #[test]
+    fn next_stack_status_keeps_deploying_untouched() {
+        let containers = vec![p("pier-app", "pier-app-web-1", "exited")];
+        assert_eq!(
+            next_stack_status("deploying", "pier-app", &containers),
+            None
+        );
+        assert_eq!(
+            next_stack_status("running", "pier-app", &containers),
+            Some("stopped")
+        );
+        assert_eq!(next_stack_status("stopped", "pier-app", &containers), None);
     }
 }
