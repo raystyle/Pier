@@ -7,6 +7,7 @@ pub mod backups;
 pub mod canvas;
 pub mod catalog;
 pub mod cloud_creds;
+pub mod cloudflare;
 pub mod compose;
 pub mod containers;
 pub mod databases;
@@ -624,6 +625,12 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         )
         // AWS host inventory (Lightsail; read tier only for now).
         .route("/aws/instances", get(aws::instances))
+        // Cloudflare read surface (zones + DNS records, Bearer API v4).
+        .route("/cloudflare/zones", get(cloudflare::zones))
+        .route(
+            "/cloudflare/zones/{zone}/records",
+            get(cloudflare::dns_records),
+        )
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),

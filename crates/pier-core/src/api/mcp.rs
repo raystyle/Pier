@@ -44,6 +44,20 @@ pub struct AwsInstancesParams {
     pub region: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CfZonesParams {
+    /// 云凭据 label(provider=cloudflare 的行,secret 即 API token)
+    pub credential: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CfRecordsParams {
+    /// 云凭据 label
+    pub credential: String,
+    /// zone id(来自 zones 列表)
+    pub zone: String,
+}
+
 /// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
 /// 工具体内合成 Owner 等效身份(与 peer-token 请求同档)。
 fn mcp_owner_user() -> crate::auth::middleware::AuthUser {
@@ -149,6 +163,35 @@ impl PierMcp {
         let r = crate::api::aws::instances(
             State(self.state.clone()),
             Query(crate::api::aws::AwsListQuery { credential, region }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出 Cloudflare zones(id/名称/状态/nameservers):credential=云凭据 label")]
+    async fn cloudflare_zones(
+        &self,
+        Parameters(CfZonesParams { credential }): Parameters<CfZonesParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::cloudflare::zones(
+            State(self.state.clone()),
+            Query(crate::api::cloudflare::CfZonesQuery { credential }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出 zone 的 DNS 记录(type/name/content/proxied/ttl)")]
+    async fn cloudflare_dns_records(
+        &self,
+        Parameters(CfRecordsParams { credential, zone }): Parameters<CfRecordsParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::cloudflare::dns_records(
+            State(self.state.clone()),
+            axum::extract::Path(zone.clone()),
+            Query(crate::api::cloudflare::CfRecordsQuery { credential }),
         )
         .await
         .map_err(|e| e.to_string())?;
