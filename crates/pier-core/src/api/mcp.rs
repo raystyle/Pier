@@ -9,6 +9,7 @@
 
 use crate::state::SharedState;
 use axum::extract::{Query, State};
+use axum::Json;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::schemars;
 use rmcp::tool;
@@ -72,6 +73,29 @@ pub struct VaultParams {
 pub struct SopsKeysParams {
     /// 密文文件路径(默认 ~/.ccoe/vault.yaml;限 vault 文件面)
     pub path: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct CfRecordWriteParams {
+    /// 云凭据 label(tier=write 才可增改,tier=destructive 才可删)
+    pub credential: String,
+    /// zone id
+    pub zone: String,
+    /// 记录类型 A/AAAA/CNAME/MX/TXT…
+    #[serde(rename = "record_type")]
+    pub record_type: String,
+    /// 记录名(如 api.example.com)
+    pub name: String,
+    /// 记录内容(IP/目标/文本)
+    pub content: String,
+    /// TTL(秒;CF 代理态固定 1)
+    pub ttl: Option<i64>,
+    /// 是否走 CF 代理(橙云)
+    pub proxied: Option<bool>,
+    /// MX/SRV 优先级
+    pub priority: Option<i64>,
+    /// 记录 id(update/delete 用)
+    pub record: Option<String>,
 }
 
 /// domains 面需要 Extension<AuthUser>——MCP 端点已在 protected 层鉴权,
@@ -308,6 +332,99 @@ impl PierMcp {
         let r = crate::api::tailscale::devices(State(self.state.clone()))
             .await
             .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "CF 建 DNS 记录(tier 门:凭据行须 write)")]
+    async fn cloudflare_record_create(
+        &self,
+        Parameters(CfRecordWriteParams {
+            credential,
+            zone,
+            record_type,
+            name,
+            content,
+            ttl,
+            proxied,
+            priority,
+            record: _,
+        }): Parameters<CfRecordWriteParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::cloudflare::create_record(
+            State(self.state.clone()),
+            Json(crate::api::cloudflare::CfRecordCreateRequest {
+                credential,
+                zone,
+                record_type,
+                name,
+                content,
+                ttl,
+                proxied,
+                priority,
+                comment: None,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "CF 改 DNS 记录(tier 门:write)")]
+    async fn cloudflare_record_update(
+        &self,
+        Parameters(CfRecordWriteParams {
+            credential,
+            zone,
+            record_type,
+            name,
+            content,
+            ttl,
+            proxied,
+            priority,
+            record,
+        }): Parameters<CfRecordWriteParams>,
+    ) -> Result<String, String> {
+        let record = record.ok_or("record id required for update")?;
+        let r = crate::api::cloudflare::update_record(
+            State(self.state.clone()),
+            Json(crate::api::cloudflare::CfRecordUpdateRequest {
+                credential,
+                zone,
+                record,
+                record_type,
+                name,
+                content,
+                ttl,
+                proxied,
+                priority,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "CF 删 DNS 记录(不可逆;tier 门:destructive)")]
+    async fn cloudflare_record_delete(
+        &self,
+        Parameters(CfRecordWriteParams {
+            credential,
+            zone,
+            record,
+            ..
+        }): Parameters<CfRecordWriteParams>,
+    ) -> Result<String, String> {
+        let record = record.ok_or("record id required for delete")?;
+        let r = crate::api::cloudflare::delete_record(
+            State(self.state.clone()),
+            Json(crate::api::cloudflare::CfRecordDeleteRequest {
+                credential,
+                zone,
+                record,
+            }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(body_to_text(r))
     }
 

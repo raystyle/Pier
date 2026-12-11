@@ -248,6 +248,35 @@ pub struct CloudSecret {
     /// Provider extras in the clear (e.g. vault api_addr under `address`) —
     /// never secrets.
     pub options: serde_json::Value,
+    /// Access tier of the credential row: `read` / `write` / `destructive`.
+    /// Consumers MUST call [`tier_gate`] before any mutating call.
+    pub tier: String,
+}
+
+/// The ADR tier model, enforced at the consumer boundary. `read` rows can
+/// never authorize a mutation; `write` authorizes non-destructive ones;
+/// `destructive` is required for irreversibles (record delete, host
+/// termination). Returns the tier string on allow.
+pub fn tier_gate(secret: &CloudSecret, minimum: &str) -> AppResult<&'static str> {
+    let ok = match (secret.tier.as_str(), minimum) {
+        (_, "read") => true,
+        ("read", _) => false,
+        ("write", "write") => true,
+        ("destructive", _) => true,
+        _ => false,
+    };
+    if ok {
+        Ok(match secret.tier.as_str() {
+            "destructive" => "destructive",
+            "write" => "write",
+            _ => "read",
+        })
+    } else {
+        Err(AppError::BadRequest(format!(
+            "credential tier '{}' does not permit this action (needs '{}')",
+            secret.tier, minimum
+        )))
+    }
 }
 
 /// Load the credential identified by `(provider, label)`; the only sanctioned
@@ -257,18 +286,27 @@ pub fn load_secret(state: &SharedState, provider: &str, label: &str) -> AppResul
         .db
         .lock()
         .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
-    let (access_key, secret_enc, region, options_json): (
+    let (access_key, secret_enc, region, options_json, tier): (
         String,
         String,
         Option<String>,
         Option<String>,
+        String,
     ) = db
         .query_row(
-            "SELECT access_key, secret_enc, region, options_json
+            "SELECT access_key, secret_enc, region, options_json, tier
              FROM cloud_credentials
              WHERE provider = ?1 AND label = ?2",
             [provider, label],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .map_err(|_| AppError::NotFound("credential not found".into()))?;
 
@@ -284,6 +322,7 @@ pub fn load_secret(state: &SharedState, provider: &str, label: &str) -> AppResul
         secret_key,
         region,
         options,
+        tier,
     })
 }
 

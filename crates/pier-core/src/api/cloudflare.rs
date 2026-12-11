@@ -1,12 +1,13 @@
-//! Cloudflare read surface (multi-cloud PaaS line, ADR pier-multi-cloud-paas
-//! #11). Bearer-token calls straight to the CF API v4 with `reqwest` — same
-//! shape as the Bunny.net client. The `cloudflare-rs` crate was evaluated at
-//! design time but its generated bindings pull far more surface than the two
-//! read endpoints the fleet matrix needs.
+//! Cloudflare surface (multi-cloud PaaS line, ADR pier-multi-cloud-paas #11
+//! + first DNS source of #13). Bearer-token calls straight to the CF API
+//! v4 with `reqwest` — same shape as the Bunny.net client. The
+//! `cloudflare-rs` crate was evaluated at design time but its generated
+//! bindings pull far more surface than the endpoints the fleet matrix
+//! needs.
 //!
-//! Read tier: `zones` (id/name/status/name_servers) and per-zone
-//! `dns_records` (A/AAAA/CNAME/MX/TXT …). Write tier (record create/update/
-//! delete) lands in the #13 DNS five-source increment behind the tier gate.
+//! Read: `zones`, per-zone `dns_records`. Write (record create/update)
+//! and destructive (record delete) are gated by the credential row's tier
+//! (`cloud_creds::tier_gate`) — the first real bite of the ADR tier model.
 
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
@@ -119,5 +120,207 @@ pub async fn dns_records(
         "zone": zone,
         "count": records.len(),
         "records": records,
+    })))
+}
+
+// ────────────────────────── write tier (#13 DNS source 1) ──────────────────────────
+
+#[derive(Deserialize)]
+pub struct CfRecordCreateRequest {
+    pub credential: String,
+    pub zone: String,
+    #[serde(rename = "type")]
+    pub record_type: String,
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub ttl: Option<i64>,
+    #[serde(default)]
+    pub proxied: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CfRecordUpdateRequest {
+    pub credential: String,
+    pub zone: String,
+    pub record: String,
+    #[serde(rename = "type")]
+    pub record_type: String,
+    pub name: String,
+    pub content: String,
+    #[serde(default)]
+    pub ttl: Option<i64>,
+    #[serde(default)]
+    pub proxied: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+async fn cf_send_json(
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: &serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .request(method, format!("{CF_API_BASE}{path}"))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Cloudflare API: {e}")))?;
+    let status = resp.status();
+    let parsed: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Cloudflare body: {e}")))?;
+    if !status.is_success() || parsed["success"] != serde_json::json!(true) {
+        let errs = parsed["errors"].to_string();
+        return Err(AppError::BadRequest(format!(
+            "Cloudflare API {status}: {errs}"
+        )));
+    }
+    Ok(parsed["result"].clone())
+}
+
+fn record_body(
+    record_type: &str,
+    name: &str,
+    content: &str,
+    ttl: Option<i64>,
+    proxied: Option<bool>,
+    priority: Option<i64>,
+    comment: Option<&str>,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "type": record_type,
+        "name": name,
+        "content": content,
+    });
+    if let Some(t) = ttl {
+        v["ttl"] = serde_json::json!(t);
+    }
+    if let Some(p) = proxied {
+        v["proxied"] = serde_json::json!(p);
+    }
+    if let Some(p) = priority {
+        v["priority"] = serde_json::json!(p);
+    }
+    if let Some(c) = comment {
+        v["comment"] = serde_json::json!(c);
+    }
+    v
+}
+
+/// POST /api/v1/cloudflare/records
+///
+/// Create a DNS record. Tier gate: `write`.
+pub async fn create_record(
+    State(state): State<SharedState>,
+    Json(body): Json<CfRecordCreateRequest>,
+) -> AppResult<impl IntoResponse> {
+    let secret = cloud_creds::load_secret(&state, "cloudflare", &body.credential)?;
+    let tier = cloud_creds::tier_gate(&secret, "write")?;
+    let result = cf_send_json(
+        &secret.secret_key,
+        reqwest::Method::POST,
+        &format!("/zones/{}/dns_records", body.zone),
+        &record_body(
+            &body.record_type,
+            &body.name,
+            &body.content,
+            body.ttl,
+            body.proxied,
+            body.priority,
+            body.comment.as_deref(),
+        ),
+    )
+    .await?;
+
+    Ok((
+        axum::http::StatusCode::CREATED,
+        Json(serde_json::json!({
+            "provider": "cloudflare",
+            "tier": tier,
+            "record": {
+                "id": result["id"],
+                "type": result["type"],
+                "name": result["name"],
+                "content": result["content"],
+            },
+        })),
+    ))
+}
+
+/// PUT /api/v1/cloudflare/records
+///
+/// Update (overwrite) a DNS record. Tier gate: `write`.
+pub async fn update_record(
+    State(state): State<SharedState>,
+    Json(body): Json<CfRecordUpdateRequest>,
+) -> AppResult<impl IntoResponse> {
+    let secret = cloud_creds::load_secret(&state, "cloudflare", &body.credential)?;
+    let tier = cloud_creds::tier_gate(&secret, "write")?;
+    let result = cf_send_json(
+        &secret.secret_key,
+        reqwest::Method::PUT,
+        &format!("/zones/{}/dns_records/{}", body.zone, body.record),
+        &record_body(
+            &body.record_type,
+            &body.name,
+            &body.content,
+            body.ttl,
+            body.proxied,
+            body.priority,
+            None,
+        ),
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "provider": "cloudflare",
+        "tier": tier,
+        "record": {
+            "id": result["id"],
+            "type": result["type"],
+            "name": result["name"],
+            "content": result["content"],
+        },
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct CfRecordDeleteRequest {
+    pub credential: String,
+    pub zone: String,
+    pub record: String,
+}
+
+/// DELETE /api/v1/cloudflare/records
+///
+/// Delete a DNS record — irreversible. Tier gate: `destructive`.
+pub async fn delete_record(
+    State(state): State<SharedState>,
+    Json(body): Json<CfRecordDeleteRequest>,
+) -> AppResult<impl IntoResponse> {
+    let secret = cloud_creds::load_secret(&state, "cloudflare", &body.credential)?;
+    let tier = cloud_creds::tier_gate(&secret, "destructive")?;
+    let _ = cf_send_json(
+        &secret.secret_key,
+        reqwest::Method::DELETE,
+        &format!("/zones/{}/dns_records/{}", body.zone, body.record),
+        &serde_json::json!({}),
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "provider": "cloudflare",
+        "tier": tier,
+        "deleted": body.record,
     })))
 }

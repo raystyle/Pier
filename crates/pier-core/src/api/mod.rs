@@ -634,6 +634,11 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             "/cloudflare/zones/{zone}/records",
             get(cloudflare::dns_records),
         )
+        // Cloudflare DNS write/destructive (DNS five-source #13, source 1) —
+        // tier-gated at the credential row.
+        .route("/cloudflare/records", post(cloudflare::create_record))
+        .route("/cloudflare/records", put(cloudflare::update_record))
+        .route("/cloudflare/records", delete(cloudflare::delete_record))
         // Vault hot-store read surface (health/keys/metadata — no values,
         // MCP red line from the credential discipline).
         .route("/vault/status", get(vault::status))
