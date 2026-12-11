@@ -341,4 +341,40 @@ mod tests {
         assert_eq!(a.len(), 8);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    fn secret_with_tier(tier: &str) -> CloudSecret {
+        CloudSecret {
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            region: None,
+            options: serde_json::json!({}),
+            tier: tier.into(),
+        }
+    }
+
+    /// The ADR tier matrix — every cell, including the rejections a read
+    /// row must produce for any mutation and the escalating allows.
+    #[test]
+    fn tier_gate_matrix() {
+        let read = secret_with_tier("read");
+        let write = secret_with_tier("write");
+        let destructive = secret_with_tier("destructive");
+
+        assert!(tier_gate(&read, "read").is_ok());
+        assert!(tier_gate(&read, "write").is_err());
+        assert!(tier_gate(&read, "destructive").is_err());
+
+        assert!(tier_gate(&write, "read").is_ok());
+        assert!(tier_gate(&write, "write").is_ok());
+        assert!(tier_gate(&write, "destructive").is_err());
+
+        assert!(tier_gate(&destructive, "read").is_ok());
+        assert!(tier_gate(&destructive, "write").is_ok());
+        assert!(tier_gate(&destructive, "destructive").is_ok());
+
+        // Unknown tier strings reject everything but read.
+        let bogus = secret_with_tier("admin");
+        assert!(tier_gate(&bogus, "read").is_ok());
+        assert!(tier_gate(&bogus, "write").is_err());
+    }
 }
