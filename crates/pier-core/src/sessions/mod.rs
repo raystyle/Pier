@@ -1,6 +1,7 @@
 //! Persistent-session connection state machine (#16 skeleton).
 //!
-//! The owner-provided ConnMachine draft, with the three "nobody drives
+//! Transport binding (russh) lives in [`transport`]; this module is the
+//! pure machine. The owner-provided ConnMachine draft, with the three "nobody drives
 //! the machine" defects this codebase fixes up front:
 //!
 //! 1. `Broken` carries the attempt counter — `Retry` increments it instead
@@ -14,6 +15,8 @@
 //! + rmux socket forward, spike-proven) plugs in behind `Action`.
 
 use std::time::Duration;
+
+pub mod transport;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnState {
