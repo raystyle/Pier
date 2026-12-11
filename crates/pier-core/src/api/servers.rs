@@ -1011,10 +1011,6 @@ fn next_stack_status(
     (next.as_str() != current).then(|| next.as_str())
 }
 
-fn compose_stack_name(name: &str) -> String {
-    format!("pier-{}", name.to_lowercase().replace(' ', "-"))
-}
-
 async fn fetch_agent_containers(
     state: &SharedState,
     server_id: &str,
@@ -1061,19 +1057,22 @@ async fn fetch_agent_containers(
     Ok(containers)
 }
 
-fn apply_stack_statuses(state: &SharedState, changes: &[(String, String)]) {
+/// Persist stack status transitions. `changes` carries `(stack_id, from, to)`;
+/// `from` is the pre-update in-memory status and is only used for the log line.
+fn apply_stack_statuses(state: &SharedState, changes: &[(String, String, String)]) {
     if changes.is_empty() {
         return;
     }
     let Ok(db) = state.db.lock() else {
         return;
     };
-    for (id, status) in changes {
-        if let Err(e) = db.execute(
+    for (id, from, to) in changes {
+        match db.execute(
             "UPDATE services SET status = ?1, updated_at = datetime('now') WHERE id = ?2",
-            rusqlite::params![status, id],
+            rusqlite::params![to, id],
         ) {
-            tracing::debug!("Compose stack {id} status update failed: {e}");
+            Ok(_) => tracing::info!("stack status changed: stack_id={id} from={from} to={to}"),
+            Err(e) => tracing::debug!("Compose stack {id} status update failed: {e}"),
         }
     }
 }
@@ -1106,7 +1105,10 @@ async fn sync_remote_stack_status(state: &SharedState, failures: &mut HashMap<St
     for (id, name, server_id, status) in rows {
         by_server.entry(server_id).or_default().push(RemoteStack {
             id,
-            stack_name: compose_stack_name(&name),
+            // `services.name` already is the compose project name (e.g.
+            // `pier-map-l2`); prefixing it produced `pier-pier-map-l2` and
+            // aggregation never matched the real containers.
+            stack_name: name.clone(),
             status,
         });
     }
@@ -1130,11 +1132,11 @@ async fn sync_remote_stack_status(state: &SharedState, failures: &mut HashMap<St
 
         match fetch_agent_containers(state, &server_id).await {
             Ok(containers) => {
-                let changes: Vec<(String, String)> = stacks
+                let changes: Vec<(String, String, String)> = stacks
                     .iter()
                     .filter_map(|s| {
                         next_stack_status(&s.status, &s.stack_name, &containers)
-                            .map(|next| (s.id.clone(), next.to_string()))
+                            .map(|next| (s.id.clone(), s.status.clone(), next.to_string()))
                     })
                     .collect();
                 for s in &stacks {
@@ -1144,12 +1146,12 @@ async fn sync_remote_stack_status(state: &SharedState, failures: &mut HashMap<St
             }
             Err(e) => {
                 tracing::debug!("Compose stack status: agent {server_id} unreachable: {e}");
-                let mut changes: Vec<(String, String)> = Vec::new();
+                let mut changes: Vec<(String, String, String)> = Vec::new();
                 for s in stacks.iter().filter(|s| s.status != "deploying") {
                     let hits = failures.entry(s.id.clone()).or_insert(0);
                     *hits = hits.saturating_add(1);
                     if *hits >= 2 && s.status != "error" {
-                        changes.push((s.id.clone(), "error".to_string()));
+                        changes.push((s.id.clone(), s.status.clone(), "error".to_string()));
                     }
                 }
                 apply_stack_statuses(state, &changes);
@@ -2399,5 +2401,26 @@ mod tests {
             Some("stopped")
         );
         assert_eq!(next_stack_status("stopped", "pier-app", &containers), None);
+    }
+
+    #[test]
+    fn stack_health_matches_raw_service_name_prefix() {
+        // 原值口径:services.name = pier-map-l2,容器名为 pier-map-l2-pier-map-1
+        // (agent 未回 project 标签时走名字前缀回退)。
+        let containers = vec![c("pier-map-l2-pier-map-1", "running")];
+        assert_eq!(
+            aggregate_stack_status("pier-map-l2", &containers),
+            StackHealth::Running
+        );
+    }
+
+    #[test]
+    fn stack_health_matches_project_label_for_raw_name() {
+        // project 口径:stack_name 为原值时 project 标签比对直接命中。
+        let containers = vec![p("ccoe-brain", "brain", "running")];
+        assert_eq!(
+            aggregate_stack_status("ccoe-brain", &containers),
+            StackHealth::Running
+        );
     }
 }

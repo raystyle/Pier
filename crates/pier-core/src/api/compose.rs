@@ -140,31 +140,33 @@ pub async fn update(
         })?
     };
 
-    if let Some(server_id) = body
-        .server_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    // `server_id` is tri-state: absent (`None`) leaves the column untouched;
+    // blank-after-trim unbinds (writes NULL) — the old `filter(!is_empty)`
+    // dropped that case entirely, so unbind could never happen; a real id is
+    // validated against `servers` before binding.
+    if let Some(raw_server_id) = body.server_id.as_deref() {
+        let bound = normalize_server_id(raw_server_id);
         let db = state
             .db
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
-        let exists = db
-            .query_row("SELECT 1 FROM servers WHERE id = ?1", [server_id], |_| {
-                Ok(())
-            })
-            .is_ok();
-        if !exists {
-            return Err(AppError::BadRequest(crate::i18n::te_args(
-                "errors.servers.server_not_found",
-                &[("id", server_id)],
-            )));
+        if let Some(server_id) = bound {
+            let exists = db
+                .query_row("SELECT 1 FROM servers WHERE id = ?1", [server_id], |_| {
+                    Ok(())
+                })
+                .is_ok();
+            if !exists {
+                return Err(AppError::BadRequest(crate::i18n::te_args(
+                    "errors.servers.server_not_found",
+                    &[("id", server_id)],
+                )));
+            }
         }
         db.execute(
             "UPDATE services SET server_id = ?1, updated_at = datetime('now')
              WHERE id = ?2 AND service_type = 'compose'",
-            rusqlite::params![server_id, id],
+            rusqlite::params![bound, &id],
         )?;
     }
 
@@ -370,4 +372,29 @@ pub async fn remove(
     db.execute("DELETE FROM services WHERE id = ?1", [&id])?;
 
     Ok(Json(serde_json::json!({"ok": true, "action": "removed"})))
+}
+
+/// Trim a request-body `server_id` into the value written to `services.server_id`:
+/// blank after trim means unbind (SQL NULL), otherwise bind the trimmed id.
+fn normalize_server_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_server_id;
+
+    #[test]
+    fn normalize_server_id_maps_blank_to_unbind() {
+        assert_eq!(normalize_server_id(""), None);
+        assert_eq!(normalize_server_id("   "), None);
+        assert_eq!(normalize_server_id("\t\n"), None);
+    }
+
+    #[test]
+    fn normalize_server_id_keeps_and_trims_binding() {
+        assert_eq!(normalize_server_id("srv-1"), Some("srv-1"));
+        assert_eq!(normalize_server_id("  srv-1 "), Some("srv-1"));
+    }
 }
