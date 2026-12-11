@@ -295,6 +295,22 @@ impl PierMcp {
         Ok(body_to_text(r))
     }
 
+    #[tool(description = "Tailnet 本节点状态:主机名/IP/tailnet 名/peer 数")]
+    async fn tailscale_status(&self) -> Result<String, String> {
+        let r = crate::api::tailscale::status(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "Tailnet 全设备清单:主机名/IP/在线态/OS/最后在线——私网主机台账")]
+    async fn tailscale_devices(&self) -> Result<String, String> {
+        let r = crate::api::tailscale::devices(State(self.state.clone()))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
     #[tool(description = "系统信息:版本/docker/disk-usage/metrics 汇总")]
     async fn system_info(&self) -> Result<String, String> {
         let r = crate::api::system::info(State(self.state.clone()))

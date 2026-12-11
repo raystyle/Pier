@@ -57,6 +57,7 @@ pub mod sops;
 pub mod sources;
 pub mod system;
 pub mod system_logs;
+pub mod tailscale;
 pub mod tasks;
 pub mod tokens;
 pub mod users;
@@ -642,6 +643,10 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         // decryption stays pipe-level on the consumer host).
         .route("/sops/keys", get(sops::keys))
         .route("/sops/keys/{key}", get(sops::key_metadata))
+        // Tailnet local face (self + peers — the private network IS the
+        // tailnet; read tier).
+        .route("/tailscale/status", get(tailscale::status))
+        .route("/tailscale/devices", get(tailscale::devices))
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),
