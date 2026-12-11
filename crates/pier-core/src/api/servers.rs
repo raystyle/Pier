@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -903,6 +905,7 @@ fn should_forward_header(name: &HeaderName) -> bool {
 pub fn spawn_heartbeat_task(state: SharedState) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let mut stack_failures: HashMap<String, u8> = HashMap::new();
         loop {
             let peer_ids: Vec<String> = {
                 let Ok(db) = state.db.lock() else {
@@ -936,9 +939,204 @@ pub fn spawn_heartbeat_task(state: SharedState) {
                     tracing::debug!("Agent heartbeat sweep failed: {e}");
                 }
             }
+            sync_remote_stack_status(&state, &mut stack_failures).await;
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
+}
+
+#[derive(Debug, PartialEq)]
+enum StackHealth {
+    Running,
+    Degraded,
+    Stopped,
+}
+
+impl StackHealth {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Degraded => "degraded",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+struct RemoteStack {
+    id: String,
+    stack_name: String,
+    status: String,
+}
+
+fn aggregate_stack_status(stack_name: &str, containers: &[(String, String)]) -> StackHealth {
+    let prefix = format!("{stack_name}-");
+    let mut total = 0usize;
+    let mut running = 0usize;
+    for (name, state) in containers {
+        if name.trim_start_matches('/').starts_with(&prefix) {
+            total += 1;
+            if state == "running" {
+                running += 1;
+            }
+        }
+    }
+    if total > 0 && running == total {
+        StackHealth::Running
+    } else if running > 0 {
+        StackHealth::Degraded
+    } else {
+        StackHealth::Stopped
+    }
+}
+
+fn compose_stack_name(name: &str) -> String {
+    format!("pier-{}", name.to_lowercase().replace(' ', "-"))
+}
+
+async fn fetch_agent_containers(
+    state: &SharedState,
+    server_id: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let conn = get_server_info(state, server_id).map_err(|e| e.to_string())?;
+    let url = format!(
+        "https://{}/api/v1/agent/containers",
+        crate::network::address::authority(&conn.host, conn.port)
+    );
+    let client = crate::network::agent_client::build_agent_client(
+        conn.tls_fingerprint.as_deref(),
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", conn.token))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("agent returned {}", resp.status()));
+    }
+    let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let containers = data["containers"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|c| {
+                    let name = c["names"]
+                        .as_str()?
+                        .split(", ")
+                        .map(|n| n.trim().trim_start_matches('/'))
+                        .find(|n| !n.is_empty())?
+                        .to_string();
+                    let state = c["state"].as_str().unwrap_or("unknown").to_string();
+                    Some((name, state))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(containers)
+}
+
+fn apply_stack_statuses(state: &SharedState, changes: &[(String, String)]) {
+    if changes.is_empty() {
+        return;
+    }
+    let Ok(db) = state.db.lock() else {
+        return;
+    };
+    for (id, status) in changes {
+        if let Err(e) = db.execute(
+            "UPDATE services SET status = ?1, updated_at = datetime('now') WHERE id = ?2",
+            rusqlite::params![status, id],
+        ) {
+            tracing::debug!("Compose stack {id} status update failed: {e}");
+        }
+    }
+}
+
+async fn sync_remote_stack_status(state: &SharedState, failures: &mut HashMap<String, u8>) {
+    let rows: Vec<(String, String, String, String)> = {
+        let Ok(db) = state.db.lock() else {
+            return;
+        };
+        let Ok(mut stmt) = db.prepare(
+            "SELECT id, name, server_id, status FROM services \
+             WHERE service_type = 'compose' AND server_id IS NOT NULL \
+               AND server_id <> 'local'",
+        ) else {
+            return;
+        };
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+        .unwrap_or_default()
+    };
+
+    let mut by_server: HashMap<String, Vec<RemoteStack>> = HashMap::new();
+    for (id, name, server_id, status) in rows {
+        by_server.entry(server_id).or_default().push(RemoteStack {
+            id,
+            stack_name: compose_stack_name(&name),
+            status,
+        });
+    }
+
+    for (server_id, stacks) in by_server {
+        let online = {
+            let Ok(db) = state.db.lock() else {
+                return;
+            };
+            db.query_row(
+                "SELECT kind, status FROM servers WHERE id = ?1",
+                [&server_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map(|(kind, status)| kind == KIND_AGENT && status == "online")
+            .unwrap_or(false)
+        };
+        if !online {
+            continue;
+        }
+
+        match fetch_agent_containers(state, &server_id).await {
+            Ok(containers) => {
+                let changes: Vec<(String, String)> = stacks
+                    .iter()
+                    .filter_map(|s| {
+                        if s.status == "deploying" {
+                            return None;
+                        }
+                        let next = aggregate_stack_status(&s.stack_name, &containers);
+                        (next.as_str() != s.status)
+                            .then(|| (s.id.clone(), next.as_str().to_string()))
+                    })
+                    .collect();
+                for s in &stacks {
+                    failures.remove(&s.id);
+                }
+                apply_stack_statuses(state, &changes);
+            }
+            Err(e) => {
+                tracing::debug!("Compose stack status: agent {server_id} unreachable: {e}");
+                let mut changes: Vec<(String, String)> = Vec::new();
+                for s in stacks.iter().filter(|s| s.status != "deploying") {
+                    let hits = failures.entry(s.id.clone()).or_insert(0);
+                    *hits = hits.saturating_add(1);
+                    if *hits >= 2 && s.status != "error" {
+                        changes.push((s.id.clone(), "error".to_string()));
+                    }
+                }
+                apply_stack_statuses(state, &changes);
+            }
+        }
+    }
 }
 
 fn get_server_kind(state: &SharedState, id: &str) -> AppResult<String> {
@@ -2048,4 +2246,68 @@ fn hb_utc(v: Option<String>) -> Option<String> {
             .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
             .unwrap_or(s)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(name: &str, state: &str) -> (String, String) {
+        (name.to_string(), state.to_string())
+    }
+
+    #[test]
+    fn stack_health_running_when_all_containers_run() {
+        let containers = vec![
+            c("pier-app-web-1", "running"),
+            c("pier-app-db-1", "running"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Running
+        );
+    }
+
+    #[test]
+    fn stack_health_degraded_when_some_containers_run() {
+        let containers = vec![c("pier-app-web-1", "running"), c("pier-app-db-1", "exited")];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Degraded
+        );
+    }
+
+    #[test]
+    fn stack_health_stopped_when_none_run() {
+        let containers = vec![c("pier-app-web-1", "exited"), c("pier-app-db-1", "exited")];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Stopped
+        );
+        assert_eq!(
+            aggregate_stack_status("pier-app", &[]),
+            StackHealth::Stopped
+        );
+    }
+
+    #[test]
+    fn stack_health_ignores_other_stacks() {
+        let containers = vec![
+            c("pier-app-web-1", "running"),
+            c("pier-appdb-web-1", "exited"),
+        ];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Running
+        );
+    }
+
+    #[test]
+    fn container_names_match_with_or_without_leading_slash() {
+        let containers = vec![c("/pier-app-web-1", "running")];
+        assert_eq!(
+            aggregate_stack_status("pier-app", &containers),
+            StackHealth::Running
+        );
+    }
 }
