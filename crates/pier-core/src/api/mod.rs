@@ -1,5 +1,6 @@
 pub mod account;
 pub mod alerts;
+pub mod aliyun;
 pub mod audit;
 pub mod auth;
 pub mod aws;
@@ -628,6 +629,10 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         )
         // AWS host inventory (Lightsail; read tier only for now).
         .route("/aws/instances", get(aws::instances))
+        // Aliyun ECS inventory + DNS records (#9 + #13 source 2, POP RPC
+        // self-signed read tier).
+        .route("/aliyun/instances", get(aliyun::instances))
+        .route("/aliyun/dns/records", get(aliyun::dns_records))
         // Cloudflare read surface (zones + DNS records, Bearer API v4).
         .route("/cloudflare/zones", get(cloudflare::zones))
         .route(

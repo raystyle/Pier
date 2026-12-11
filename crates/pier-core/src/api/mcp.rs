@@ -60,6 +60,22 @@ pub struct CfRecordsParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AliParams {
+    /// 云凭据 label(provider=aliyun)
+    pub credential: String,
+    /// 区域 id(如 cn-beijing;缺省走凭据行)
+    pub region: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AliDnsParams {
+    /// 云凭据 label(provider=aliyun)
+    pub credential: String,
+    /// 域名(如 d3fend.cn)
+    pub domain: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct VaultParams {
     /// 云凭据 label(provider=vault;secret 即 Vault token)
     pub credential: String,
@@ -422,6 +438,36 @@ impl PierMcp {
                 zone,
                 record,
             }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(
+        description = "列出阿里云 ECS 主机(instance_id/名称/状态/IP/OS):credential=云凭据 label"
+    )]
+    async fn aliyun_instances(
+        &self,
+        Parameters(AliParams { credential, region }): Parameters<AliParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::aliyun::instances(
+            State(self.state.clone()),
+            Query(crate::api::aliyun::AliQuery { credential, region }),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(body_to_text(r))
+    }
+
+    #[tool(description = "列出阿里云解析记录(公网权威 DNS):credential+domain")]
+    async fn aliyun_dns_records(
+        &self,
+        Parameters(AliDnsParams { credential, domain }): Parameters<AliDnsParams>,
+    ) -> Result<String, String> {
+        let r = crate::api::aliyun::dns_records(
+            State(self.state.clone()),
+            Query(crate::api::aliyun::AliDnsQuery { credential, domain }),
         )
         .await
         .map_err(|e| e.to_string())?;
