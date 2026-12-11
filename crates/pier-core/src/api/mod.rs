@@ -196,9 +196,6 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
         );
 
     let protected = Router::new()
-        // MCP server (Model Context Protocol) — /api/v1/mcp, streamable HTTP.
-        // 鉴权三轨同本层(session cookie / Bearer token / X-Pier-Peer-Token)。
-        .nest("/mcp", mcp::mcp_route(state.clone()))
         // Auth
         .route("/auth/logout", post(auth::logout))
         .route("/auth/session", get(auth::session_check))
@@ -877,6 +874,7 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
                 state.clone(),
                 require_auth,
             ));
+
 
     // Write-federation surface — completely separate auth path
     // (X-Pier-Federation, not sessions/Bearer). Mounted at

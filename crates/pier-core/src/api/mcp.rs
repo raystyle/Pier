@@ -264,8 +264,13 @@ fn body_to_text<R: axum::response::IntoResponse>(resp: R) -> String {
 
 // ────────────────────────── 挂载 ──────────────────────────
 
-/// 构建 /api/v1/mcp 端点的 Tower service(挂 protected 层,三轨鉴权同现面)。
-pub fn mcp_route(state: SharedState) -> axum::Router<SharedState> {
+/// 独立 /mcp 端点(根路径,与 /registry/npm 同级;不经 /api/v1 前缀)。
+/// 自带 require_auth 层:session cookie / Bearer API token / X-Pier-Peer-Token
+/// 三轨鉴权与 API 面同档。
+pub fn mcp_public_router(state: SharedState) -> axum::Router<SharedState> {
+    use axum::middleware::from_fn_with_state;
+    use crate::auth::middleware::require_auth;
+    let state_for_auth = state.clone();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true);
@@ -274,5 +279,7 @@ pub fn mcp_route(state: SharedState) -> axum::Router<SharedState> {
         LocalSessionManager::default().into(),
         config,
     );
-    axum::Router::new().route_service("/mcp", svc)
+    axum::Router::new()
+        .route_service("/", svc)
+        .layer(from_fn_with_state(state_for_auth, require_auth))
 }
