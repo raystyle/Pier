@@ -2451,6 +2451,7 @@ errors:
     token_param_required: token 参数为必填项
     id_param_required: id 参数为必填项
     agent_list_failed: "agent 拒绝了容器列表请求（%{status}）：%{body}"
+    agent_deploy_failed: "agent 拒绝了部署请求（%{status}）：%{body}"
     rotate_read_only: 服务器已标记为只读——跳过令牌轮换
     patch_empty_body: PATCH 请求体必须至少包含一个字段
   databases:

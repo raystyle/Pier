@@ -1737,6 +1737,18 @@ pub async fn deploy_to_server(
                 &[("error", &e.to_string())],
             ))
         })?;
+    // Non-2xx → surface the agent's own status + body as a 400. Decoding the
+    // error body as JSON and 500ing on the failure hid the agent's readable
+    // 422 ("compose rejected: …") behind a stack trace. Same `is_success` +
+    // `text()` + `truncate_300` idiom as the container-list handler above.
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = truncate_300(&resp.text().await.unwrap_or_default());
+        return Err(AppError::BadRequest(crate::i18n::te_args(
+            "errors.servers.agent_deploy_failed",
+            &[("status", &status.to_string()), ("body", &body)],
+        )));
+    }
     let data: serde_json::Value = resp
         .json()
         .await

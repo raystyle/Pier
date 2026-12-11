@@ -2485,6 +2485,7 @@ errors:
     token_param_required: token parameter required
     id_param_required: id parameter required
     agent_list_failed: "agent refused container list (%{status}): %{body}"
+    agent_deploy_failed: "agent refused deploy (%{status}): %{body}"
     rotate_read_only: server is marked read-only — token rotation is skipped
     patch_empty_body: PATCH body must include at least one field
   databases:

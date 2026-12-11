@@ -2450,6 +2450,7 @@ errors:
     token_param_required: el parámetro token es obligatorio
     id_param_required: el parámetro id es obligatorio
     agent_list_failed: "el agente rechazó la lista de contenedores (%{status}): %{body}"
+    agent_deploy_failed: "el agente rechazó el despliegue (%{status}): %{body}"
     rotate_read_only: el servidor está marcado como solo lectura — se omite la rotación de tokens
     patch_empty_body: el cuerpo del PATCH debe incluir al menos un campo
   databases:
