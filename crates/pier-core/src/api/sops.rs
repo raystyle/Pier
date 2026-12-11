@@ -1,24 +1,21 @@
 //! SOPS cold-store read surface (multi-cloud PaaS line, ADR
-//! pier-multi-cloud-paas #15). The cold store is the age-encrypted
-//! `vault.yaml` on each host; this face enumerates it — key names and
-//! per-key metadata only.
+//! pier-multi-cloud-paas #15) — **library integration via `rops`** (owner
+//! ruling: SOPS 走直接集成库, not text parsing, not shelling out). The cold
+//! store is the age-encrypted `vault.yaml`; rops parses and decrypts it
+//! in-process against the age identity (SOPS_AGE_KEY_FILE / default
+//! ~/.config/sops/age/keys.txt).
 //!
-//! **Value red line (same as the Vault face)**: no handler decrypts a
-//! single key's value for the API/MCP surface. Decryption stays a
-//! pipe-level action (`sops -d --extract | consumer`) executed where the
-//! consumer lives — on the host, by the agent. What Pier exposes:
+//! **Value red line (same as the Vault face)**: values are decrypted in
+//! memory so we can fingerprint them for drift checks, but no handler ever
+//! returns a value — only key names, sha8 value-fingerprints (same J-08
+//! form custodian uses), and metadata. Value flows stay pipe-level on the
+//! consumer host.
 //!
-//! - `GET /sops/keys?path=~/.ccoe/vault.yaml` — parse the YAML *ciphertext*
-//!   (SOPS leaves key names in the clear, values are `ENC[...]` blobs) and
-//!   list names + value-fingerprint (sha256 of the decrypted-then-rehashed
-//!   value is NOT computed here — we fingerprint the ciphertext block, a
-//!   stable identity that never reveals the value).
-//! - `GET /sops/keys/{key}` — single key metadata: which file, MAC version,
-//!   sops metadata block, ciphertext fingerprint.
+//! - `GET /sops/keys` — names + fingerprints + metadata block version.
+//! - `GET /sops/keys/{key}` — single key: file, fingerprint, type.
 //!
-//! Parsing is local-file only (no network); the path is constrained to
-//! `~/.ccoe/vault.yaml` and `/opt/pier/data` by default (config allowlist)
-//! to keep this from becoming an arbitrary-file reader.
+//! Falls back to ciphertext-only enumeration when no age identity is
+//! present (names are plaintext in the file by SOPS design).
 
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
@@ -54,16 +51,95 @@ fn resolve_path(raw: &Option<String>) -> AppResult<std::path::PathBuf> {
     Ok(p)
 }
 
-/// Parse the SOPS ciphertext YAML and return key names. SOPS stores values
-/// as `ENC[AES256_GCM,data:...,type:str]` — names are plaintext by design
-/// (they are metadata), values never leave the blob. We return the name and
-/// a fingerprint of the ENC blob (stable identity, no value).
+/// Enumerated key: name + fingerprint. With rops decryption the
+/// fingerprint is over the **decrypted value** (same J-08 form custodian's
+/// blind verification uses — drift checks against vault hot store compare
+/// like-for-like); in ciphertext-fallback mode it is over the ENC blob.
+pub struct SopsKey {
+    pub name: String,
+    pub fingerprint: String,
+    pub decrypted: bool,
+}
+
+/// Enumerate keys via the rops library: parse + decrypt in-process with the
+/// age identity, render the decrypted tree back to YAML text (RopsFile is
+/// `Display`), then fingerprint leaf values from that text — values are
+/// dropped before returning. rops 0.1.7 keeps its internal map types
+/// `pub(crate)`, so the Display round-trip is the sanctioned library exit.
+/// Returns None when no identity is available or decryption fails — caller
+/// falls back to ciphertext-only enumeration.
+fn enumerate_with_rops(text: &str) -> Option<Vec<SopsKey>> {
+    use rops::cryptography::cipher::AES256GCM;
+    use rops::cryptography::hasher::SHA512;
+    use rops::file::format::YamlFileFormat;
+    use rops::file::state::EncryptedFile;
+    use rops::file::RopsFile;
+
+    let file: RopsFile<EncryptedFile<AES256GCM, SHA512>, YamlFileFormat> = text.parse().ok()?;
+    let decrypted = file.decrypt::<YamlFileFormat>().ok()?;
+    let plaintext = decrypted.to_string();
+    let docs: Vec<serde_yaml::Value> = serde_yaml::Deserializer::from_str(&plaintext)
+        .map(serde_yaml::Value::deserialize)
+        .collect::<Result<_, _>>()
+        .ok()?;
+
+    let mut out = Vec::new();
+    for doc in docs {
+        walk_yaml("", &doc, &mut out);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Fingerprint leaves of the decrypted YAML. Nested maps flatten to
+/// dotted paths; sequences to `[i]`.
+fn walk_yaml(prefix: &str, node: &serde_yaml::Value, out: &mut Vec<SopsKey>) {
+    match node {
+        serde_yaml::Value::Mapping(map) => {
+            for (k, v) in map {
+                if let Some(key) = k.as_str() {
+                    let name = if prefix.is_empty() {
+                        key.to_string()
+                    } else {
+                        format!("{prefix}.{key}")
+                    };
+                    walk_yaml(&name, v, out);
+                }
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for (i, v) in seq.iter().enumerate() {
+                walk_yaml(&format!("{prefix}[{i}]"), v, out);
+            }
+        }
+        serde_yaml::Value::Null => {}
+        leaf => {
+            let value_text = match leaf {
+                serde_yaml::Value::String(s) => s.clone(),
+                serde_yaml::Value::Number(n) => n.to_string(),
+                serde_yaml::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            let fp = format!("{:x}", Sha256::digest(value_text.as_bytes()))[..8].to_string();
+            out.push(SopsKey {
+                name: prefix.to_string(),
+                fingerprint: fp,
+                decrypted: true,
+            });
+        }
+    }
+}
+
+/// Ciphertext-only fallback: names are plaintext in the file by SOPS
+/// design; fingerprint the ENC blob (stable identity, never the value).
 fn parse_keys(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("- ") {
-            // list item, e.g. "sync_keys:" list or plain strings — skip
             let _ = rest;
             continue;
         }
@@ -82,6 +158,21 @@ fn parse_keys(text: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Load the cold store: rops first, ciphertext fallback second.
+fn load_keys(text: &str) -> Vec<SopsKey> {
+    if let Some(keys) = enumerate_with_rops(text) {
+        return keys;
+    }
+    parse_keys(text)
+        .into_iter()
+        .map(|(name, fingerprint)| SopsKey {
+            name,
+            fingerprint,
+            decrypted: false,
+        })
+        .collect()
+}
+
 /// GET /api/v1/sops/keys
 pub async fn keys(
     State(_state): State<SharedState>,
@@ -90,21 +181,28 @@ pub async fn keys(
     let path = resolve_path(&q.path)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| AppError::BadRequest(format!("read {}: {e}", path.display())))?;
-    let sops_version = text.contains("sops_mac").then(|| "sops".to_string());
-    let entries = parse_keys(&text);
-    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    let store = if text.contains("sops_mac") {
+        "sops"
+    } else {
+        ""
+    };
+    let entries = load_keys(&text);
+    let names: Vec<&str> = entries.iter().map(|k| k.name.as_str()).collect();
+    let decrypted = entries.iter().any(|k| k.decrypted);
 
     Ok(Json(serde_json::json!({
         "file": path.display().to_string(),
-        "store": sops_version.unwrap_or_default(),
+        "store": store,
         "count": entries.len(),
+        "values_fingerprinted": decrypted,
         "keys": names,
     })))
 }
 
 /// GET /api/v1/sops/keys/{key}
 ///
-/// Single key: file + ciphertext fingerprint. No decryption.
+/// Single key: file + fingerprint (decrypted-value sha8 when rops had an
+/// identity, ENC-blob sha8 otherwise). The value never leaves this module.
 pub async fn key_metadata(
     State(_state): State<SharedState>,
     Path(key): Path<String>,
@@ -116,15 +214,15 @@ pub async fn key_metadata(
     let path = resolve_path(&q.path)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| AppError::BadRequest(format!("read {}: {e}", path.display())))?;
-    let entries = parse_keys(&text);
-    let found = entries.iter().find(|(n, _)| n == &key);
+    let entries = load_keys(&text);
+    let found = entries.iter().find(|k| k.name == key);
 
     match found {
-        Some((name, fp)) => Ok(Json(serde_json::json!({
+        Some(entry) => Ok(Json(serde_json::json!({
             "file": path.display().to_string(),
-            "key": name,
-            "fingerprint": fp,
-            "decrypted": false,
+            "key": entry.name,
+            "fingerprint": entry.fingerprint,
+            "fingerprint_basis": if entry.decrypted { "value" } else { "ciphertext" },
         }))),
         None => Err(AppError::NotFound(format!(
             "key {key} not in {path}",
