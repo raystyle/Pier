@@ -52,3 +52,4 @@ dist/
 *.tar.gz
 *.zip
 /crates/pier-core/data/
+.claude/state/
