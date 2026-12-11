@@ -268,12 +268,38 @@ fn body_to_text<R: axum::response::IntoResponse>(resp: R) -> String {
 /// 自带 require_auth 层:session cookie / Bearer API token / X-Pier-Peer-Token
 /// 三轨鉴权与 API 面同档。
 pub fn mcp_public_router(state: SharedState) -> axum::Router<SharedState> {
+    // allowed_hosts:本地三形恒放行;舰队域从 settings 表 proxy.platform_domain 读
+    // (main.rs 同源键,zero hardcode——域变更改设置不改码)。
+    // DB 锁拿不到时退化为仅本地三形(域头会被拒,但服务不炸)。
+    let platform_domain: String = match state.db.lock() {
+        Ok(db) => db
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'proxy.platform_domain'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    let mut hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    if !platform_domain.is_empty() {
+        hosts.push(platform_domain);
+    }
+    mcp_router_with_hosts(state, hosts)
+}
+
+fn mcp_router_with_hosts(state: SharedState, hosts: Vec<String>) -> axum::Router<SharedState> {
     use axum::middleware::from_fn_with_state;
     use crate::auth::middleware::require_auth;
-    let state_for_auth = state.clone();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
-        .with_json_response(true);
+        .with_json_response(true)
+        .with_allowed_hosts(hosts);
+    let state_for_auth = state.clone();
     let svc = StreamableHttpService::new(
         move || Ok(PierMcp { state: state.clone() }),
         LocalSessionManager::default().into(),
