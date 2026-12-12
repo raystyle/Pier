@@ -1,10 +1,14 @@
 pub mod account;
 pub mod alerts;
+pub mod aliyun;
 pub mod audit;
 pub mod auth;
+pub mod aws;
 pub mod backups;
 pub mod canvas;
 pub mod catalog;
+pub mod cloud_creds;
+pub mod cloudflare;
 pub mod compose;
 pub mod containers;
 pub mod databases;
@@ -23,6 +27,7 @@ pub mod federation;
 pub mod federation_agent;
 pub mod federation_tokens;
 pub mod grants;
+pub mod headscale;
 pub mod images;
 pub mod install;
 pub mod invitations;
@@ -49,13 +54,18 @@ pub mod schedules;
 pub mod security;
 pub mod servers;
 pub mod service_dns;
+pub mod sessions_run;
 pub mod settings_railpack;
+pub mod sops;
 pub mod sources;
 pub mod system;
 pub mod system_logs;
+pub mod tailscale;
 pub mod tasks;
+pub mod tencent;
 pub mod tokens;
 pub mod users;
+pub mod vault;
 pub mod webhooks;
 
 use std::sync::Arc;
@@ -609,6 +619,55 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
             "/registries",
             get(registries::list).post(registries::create),
         )
+        // Cloud provider credentials (multi-cloud PaaS line — AWS/Aliyun/
+        // Tencent/Cloudflare + DNS five-source). Secrets never leave the
+        // server; responses carry only id/label/fingerprint.
+        .route(
+            "/cloud/credentials",
+            get(cloud_creds::list).post(cloud_creds::create),
+        )
+        .route(
+            "/cloud/credentials/{id}",
+            put(cloud_creds::update).delete(cloud_creds::remove),
+        )
+        // AWS host inventory (Lightsail; read tier only for now).
+        .route("/aws/instances", get(aws::instances))
+        // Aliyun ECS inventory + DNS records (#9 + #13 source 2, POP RPC
+        // self-signed read tier).
+        .route("/aliyun/instances", get(aliyun::instances))
+        .route("/aliyun/dns/records", get(aliyun::dns_records))
+        // Tencent CVM inventory (#10, TC3-HMAC-SHA256 self-signed).
+        .route("/tencent/instances", get(tencent::instances))
+        // HeadScale MagicDNS records (#13 source 3, internal DNS over SSH
+        // from the tc-bj anchor — read tier).
+        .route("/headscale/records", get(headscale::records))
+        // Persistent-session one-shot exec (#16 — ConnMachine-driven
+        // retries, russh transport).
+        .route("/sessions/run", post(sessions_run::run))
+        // Cloudflare read surface (zones + DNS records, Bearer API v4).
+        .route("/cloudflare/zones", get(cloudflare::zones))
+        .route(
+            "/cloudflare/zones/{zone}/records",
+            get(cloudflare::dns_records),
+        )
+        // Cloudflare DNS write/destructive (DNS five-source #13, source 1) —
+        // tier-gated at the credential row.
+        .route("/cloudflare/records", post(cloudflare::create_record))
+        .route("/cloudflare/records", put(cloudflare::update_record))
+        .route("/cloudflare/records", delete(cloudflare::delete_record))
+        // Vault hot-store read surface (health/keys/metadata — no values,
+        // MCP red line from the credential discipline).
+        .route("/vault/status", get(vault::status))
+        .route("/vault/keys", get(vault::keys))
+        .route("/vault/keys/{*path}", get(vault::key_metadata))
+        // SOPS cold-store read surface (ciphertext key names + fingerprints;
+        // decryption stays pipe-level on the consumer host).
+        .route("/sops/keys", get(sops::keys))
+        .route("/sops/keys/{key}", get(sops::key_metadata))
+        // Tailnet local face (self + peers — the private network IS the
+        // tailnet; read tier).
+        .route("/tailscale/status", get(tailscale::status))
+        .route("/tailscale/devices", get(tailscale::devices))
         .route(
             "/registries/{id}",
             put(registries::update).delete(registries::remove),
@@ -874,7 +933,6 @@ pub fn api_router(state: SharedState) -> Router<SharedState> {
                 state.clone(),
                 require_auth,
             ));
-
 
     // Write-federation surface — completely separate auth path
     // (X-Pier-Federation, not sessions/Bearer). Mounted at

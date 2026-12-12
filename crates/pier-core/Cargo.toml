@@ -87,6 +87,7 @@ reqwest = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-sdk-lightsail = { workspace = true }
 
 # Cron
 cron = { workspace = true }
@@ -139,6 +140,10 @@ qrcode = { workspace = true }
 # Markdown rendering (npm package READMEs)
 pulldown-cmark = { workspace = true }
 ammonia = { workspace = true }
+rops = { version = "0.1.7", default-features = false, features = ["age", "yaml", "aes-gcm", "sha2"] }
+serde_yaml = "0.9"
+sha1 = "0.10"
+russh = "0.66"
 
 [features]
 # `db-browser` ships the in-panel database browser (native sqlx driver).
